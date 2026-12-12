@@ -1,14 +1,28 @@
-# The host for Linux arm64 (glibc) and Android (NDK, API 29): make -f Makefile.linux GAME=<base game title ID> [TARGET=linux|android]
-# A "null" host: no window, no picture (the NVN record layer, dm/gfx/nvn/hle_nvn.c, hands its work to a null replay, linux/gfx_null_linux.c) and no sound device (the silent sink, or on Android an AAudio
-# stream behind the AudioUnit, linux/audiotoolbox.c). The Mac Makefile is the reference: the same profile header, the same third-party sources and their flags, one object per
-# source. Every host source goes through linux/cc.sh (the compat layer: force-included linux/dm_linux_compat.h, linux/include, and compat.c, dispatch.c, blocks.c and
-# audiotoolbox.c, the AudioUnit, at the link); the Apple-only Objective-C files are replaced by linux/*_linux.c, one each (see the list below). Outputs, all under gen/ (git-ignored):
-#   gen/<TARGET>/<GAME>/dmhost       the executable (TARGET linux: started under qemu-user on an x86_64 machine for its --check-tables step, as the Mac build runs it)
+# The host for Linux arm64 (glibc) and Android (NDK, API 29): make -f Makefile.linux GAME=<base game title ID> [TARGET=linux|android] [GFX=vk|null]
+# GFX is the graphics replay the NVN record layer (dm/gfx/nvn/hle_nvn.c) hands its work to, in place of the Mac's nvn_mtl.m:
+#   vk    (the default) the Vulkan replay, dm/gfx/vkr (VULKAN.md there): it opens libvulkan.so.1 at run time, so the link needs no Vulkan library, and with no Vulkan device it says so
+#         in a [RED] line and draws nothing. On Android it presents to the app's window (vkr_front.h); on Linux it has no window and presents offscreen (DM_NVN_SHOT)
+#   null  linux/gfx_null_linux.c: a GPU that runs every submission's CPU-visible effects at once and draws nothing
+# The default is vk on both targets: the Android app needs it for any picture, and on Linux it costs nothing at link time and keeps the arm64 link (and its --check-tables run) of the
+# host the phone runs. GFX=null is kept for a host without a GPU whose submissions must still complete with their buffer writes done (the null replay does copies and fills on the CPU).
+# Sound: a silent sink, or on Android an AAudio stream behind the AudioUnit (linux/audiotoolbox.c). The front end: linux/front_linux.c (windowless) on Linux; on Android the app's
+# (dm/android/app/native/host/front_android.c and frame_bridge_android.c, dm/android/app/README.md). The Mac Makefile is the reference: the same profile header, the same third-party
+# sources and their flags, one object per source. Every host source goes through linux/cc.sh (the compat layer: force-included linux/dm_linux_compat.h, linux/include, and
+# compat.c, dispatch.c, blocks.c and audiotoolbox.c, the AudioUnit, at the link); the Apple-only Objective-C files are replaced by linux/*_linux.c, one each (see the list below).
+# Outputs, all under gen/ (git-ignored):
+#   gen/<TARGET>/<GAME>/dmhost       the executable (TARGET linux: started under qemu-user on an x86_64 machine for its --check-tables step, as the Mac build runs it; TARGET android:
+#                                    what the APK packs as lib/arm64-v8a/libdmhost.so, dm/android/app/native/Makefile)
 #   gen/<TARGET>/<GAME>/obj/         the host's objects, one per source, with their dependency files
 #   gen/<TARGET>/{vpx,dav1d,opus}/   libvpx, dav1d and libopus, built as the Mac Makefile builds them
 PYTHON ?= $(or $(DM_PYTHON),python3)
 TARGET ?= linux
-NDK ?= /opt/ndk/android-ndk-r27c
+GFX ?= vk
+NDK ?= $(or $(ANDROID_NDK_HOME),/opt/ndk/android-ndk-r27c)
+# The NDK's prebuilt tools are per build machine: linux-x86_64, darwin-x86_64 (the NDK ships x86_64 tools for macOS; an arm64 Mac runs them under Rosetta), windows-x86_64.
+# The first of this machine's folders present under toolchains/llvm/prebuilt (NDK_HOST overrides it)
+NDK_HOSTS = $(if $(filter Darwin,$(shell uname -s)),darwin-x86_64 darwin-arm64,linux-x86_64)
+NDK_HOST ?= $(firstword $(foreach t,$(NDK_HOSTS),$(if $(wildcard $(NDK)/toolchains/llvm/prebuilt/$(t)/bin),$(t))) $(NDK_HOSTS))
+NDK_BIN = $(NDK)/toolchains/llvm/prebuilt/$(NDK_HOST)/bin
 ifeq ($(strip $(GAME)),)
 ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),dmhost)),)
 $(error GAME is not set: make -f Makefile.linux GAME=<base game title ID>: $(shell "$(PYTHON)" ../games/game.py list | awk -F'\t' '{printf "%s (%s)  ", $$1, $$3}'))
@@ -16,12 +30,18 @@ endif
 endif
 ifeq ($(TARGET),linux)
 CC_T = clang --target=aarch64-linux-gnu
+ifeq ($(origin AR),default)
+AR = llvm-ar
+endif
 RUN ?= $(if $(filter aarch64 arm64,$(shell uname -m)),,qemu-aarch64-static -L /usr/aarch64-linux-gnu)
 TARGET_LIBS = -lz
 else ifeq ($(TARGET),android)
-CC_T = $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
+CC_T = $(NDK_BIN)/aarch64-linux-android29-clang
+# the NDK's own llvm-ar, beside its clang: the build machine needs nothing else
+AR = $(NDK_BIN)/llvm-ar
 RUN = :   # nothing here runs an Android executable: --check-tables is not run (an arm64 Android device or emulator runs it: dmhost --check-tables)
-TARGET_LIBS = -lz -lmediandk
+# libandroid and libnativewindow: the app's front end (the AImageReader window of the process transport, frame_bridge_android.c)
+TARGET_LIBS = -lz -lmediandk -landroid -lnativewindow
 else
 $(error TARGET must be linux or android)
 endif
@@ -40,7 +60,7 @@ $(O)/vpx/%.o: $(VPX)/%.c $(wildcard $(VPX)/config/*.h) Makefile.linux
 	@mkdir -p $(dir $@)
 	$(CC_T) -O2 -g -fPIC -I$(VPX) -I$(VPX)/config -c $< -o $@
 $(VPX_LIB): $(patsubst $(VPX)/%.c,$(O)/vpx/%.o,$(VPX_SRC))
-	rm -f $@; llvm-ar rcs $@ $^
+	rm -f $@; $(AR) rcs $@ $^
 # dav1d's configuration is meson's for arm64 Darwin. Two of its lines are Mach-O's and change for ELF, in a copy the build makes: PREFIX (C symbols carry a leading underscore;
 # asm.S adds one to every exported assembly symbol when it is defined) is undefined, and HAVE_GETAUXVAL is 1 (CPU features from the auxiliary vector, src/arm/cpu.c, where
 # Darwin asks sysctl). Everything else holds for any arm64 ELF target: the architecture, the assembler's arch extensions, the bit depths
@@ -58,7 +78,7 @@ $(O)/dav1d/%.o: $(DAV1D)/% $(DAV1D_H) $(DAV1D_CFG) Makefile.linux
 	@mkdir -p $(dir $@)
 	$(CC_T) -O2 -g -fPIC -fvisibility=hidden -fomit-frame-pointer -fno-align-functions -I$(dir $(DAV1D_CFG)) -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/config -c $< -o $@
 $(DAV1D_LIB): $(patsubst $(DAV1D)/%,$(O)/dav1d/%.o,$(DAV1D_SRC))
-	rm -f $@; llvm-ar rcs $@ $^
+	rm -f $@; $(AR) rcs $@ $^
 OPUS = ../third_party/opus
 OPUS_SRC = $(sort $(shell find $(OPUS) -name '*.c'))
 OPUS_LIB = $(O)/opus/libopus.a
@@ -67,7 +87,7 @@ $(O)/opus/%.o: $(OPUS)/%.c $(sort $(shell find $(OPUS) -name '*.h')) Makefile.li
 	@mkdir -p $(dir $@)
 	$(CC_T) -O2 -g -fPIC -fvisibility=hidden $(OPUS_DEFS) -I$(OPUS) -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/src -c $< -o $@
 $(OPUS_LIB): $(patsubst $(OPUS)/%.c,$(O)/opus/%.o,$(OPUS_SRC))
-	rm -f $@; llvm-ar rcs $@ $^
+	rm -f $@; $(AR) rcs $@ $^
 .PHONY: libs
 libs: $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB)
 
@@ -79,30 +99,42 @@ HOST_C = main.c loader.c hle.c crash.c probe.c thread.c save_sync.c session_even
 #   lan_discovery.m -> linux/lan_discovery_linux.c                         the album's CoreGraphics PNG (hle_album.c) -> linux/album_png_linux.c (zlib)
 #   AudioToolbox's AudioUnit and AudioObject (hle_audio.c) -> linux/audiotoolbox.c with linux/include/AudioToolbox (a silent clock; AAudio on Android)
 #   VideoToolbox (hle_movie*.c, hle_codec_video.c) -> linux/include/VideoToolbox: absent (H.264 [RED], AV1 on dav1d); on Android linux/movie_avc_android.c (AMediaCodec)
-#   the graphics backend's replay (dm/gfx/nvn/nvn_mtl.m, nvn_owner.m's own_prog_record, nvn_capture.inc's hooks) -> linux/gfx_null_linux.c (no picture)
+#   the graphics backend's replay (dm/gfx/nvn/nvn_mtl.m, nvn_owner.m's own_prog_record, nvn_capture.inc's hooks) -> dm/gfx/vkr (GFX=vk) or linux/gfx_null_linux.c (GFX=null)
+#   front_mac.m on Android -> the app's front end, ../android/app/native/host/front_android.c and frame_bridge_android.c, in place of linux/front_linux.c
 #   Darwin runtime symbols called out of line (mach_absolute_time from nvn_entry.S, objc_autoreleasePoolPush / Pop, thread_selfcounts) -> linux/darwin_linux.c
 #   entry.S, nvn_entry.S, nvn_thunks.S (Mach-O assembly) -> the same files, spelled for ELF at build time by linux/macho_asm.py
 # Not replaced, because nothing in a windowless host reaches them: haptics_apple.m, pad_switch2_apple.m, audio_input_dualsense_mac.m (front_mac.m's controllers, set up only
 # with a window), audio_input_mac.m (audio_input.h's inline "no input" hooks, as on iOS), save_sync_apple.m and web_apple.m (save_sync.c's and hle_web.c's weak defaults: local
 # POSIX save copies; no web view)
-LINUX_SRC = $(filter-out linux/movie_avc_android.c,$(sort $(wildcard linux/*_linux.c)))
+LINUX_SRC = $(filter-out linux/movie_avc_android.c linux/gfx_null_linux.c,$(sort $(wildcard linux/*_linux.c)))
+APP_NATIVE = ../android/app/native
+APP_SRC =
 ifeq ($(TARGET),android)
 HOST_C := $(filter-out hle_movie_avc.c,$(HOST_C))
-LINUX_SRC += linux/movie_avc_android.c
+LINUX_SRC := $(filter-out linux/front_linux.c,$(LINUX_SRC)) linux/movie_avc_android.c
+APP_SRC = $(APP_NATIVE)/host/front_android.c $(APP_NATIVE)/host/frame_bridge_android.c
 endif
 # Not linked yet, each with its reason. A file leaves this list when it compiles for Linux; what it provides is then its own. None at present
 LINUX_PENDING =
 HOST_C := $(filter-out $(LINUX_PENDING),$(HOST_C))
 # dm/gfx: the Mac Makefile's C sources (the services nv and vi, the NVN record layer hle_nvn.c and its capture, the texture code) and its two assembly files; its .m, .cpp
-# and Metal are the Metal backend, whose replay layer (nvn_mtl.m: the mtl_* functions hle_nvn.c calls) linux/gfx_null_linux.c stands in for: no picture
+# and Metal are the Metal backend, whose replay layer (nvn_mtl.m: the mtl_* functions hle_nvn.c calls) GFX picks the stand-in for (the head of this file)
 GFX_C = $(sort $(wildcard ../gfx/*.c ../gfx/nvn/*.c ../gfx/tex/*.c))
+ifeq ($(GFX),vk)
+GFX_C += $(sort $(wildcard ../gfx/vkr/*.c))
+else ifeq ($(GFX),null)
+LINUX_SRC += linux/gfx_null_linux.c
+else
+$(error GFX must be vk or null)
+endif
 GFX_S = ../gfx/nvn/nvn_entry.S ../gfx/nvn/nvn_thunks.S
 HOST_S = entry.S $(GFX_S)
 
 CFLAGS = -O2 -g -Wall -Wno-unused-function
 HOST_CFLAGS = $(CFLAGS) -I. -I../gfx/nvn/include -I../third_party/vulkan-headers/include -I$(dir $(GAME_H)) -I$(VPX) -I$(DAV1D)/include -I$(OPUS)/include -I../third_party/stb_vorbis
 OBJ_DIR = $(O)/$(GAME)/obj
-HOST_OBJ = $(foreach s,$(HOST_C) $(LINUX_SRC) $(HOST_S),$(OBJ_DIR)/host/$(s).o) $(foreach s,$(GFX_C),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o)
+HOST_OBJ = $(foreach s,$(HOST_C) $(LINUX_SRC) $(HOST_S),$(OBJ_DIR)/host/$(s).o) $(foreach s,$(GFX_C),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o) \
+           $(foreach s,$(APP_SRC),$(OBJ_DIR)/app/$(notdir $(s)).o)
 HOST_BIN = $(O)/$(GAME)/dmhost
 .DEFAULT_GOAL := dmhost
 .PHONY: dmhost game_profile clean FORCE
@@ -118,6 +150,11 @@ $(OBJ_DIR)/host/%.c.o: %.c $(COMPAT) Makefile.linux | $(GAME_H)
 $(OBJ_DIR)/gfx/%.c.o: ../gfx/%.c $(COMPAT) Makefile.linux | $(GAME_H)
 	@mkdir -p $(dir $@)
 	$(LCC) $(HOST_CFLAGS) -MMD -MP -c $< -o $@
+# The Android app's front end (TARGET=android), with its records' header and the replay's front-end interface (vkr_front.h) on its include path. It calls vkr_front.h's three
+# functions; with GFX=null its weak stand-ins answer them (no picture)
+$(OBJ_DIR)/app/%.c.o: $(APP_NATIVE)/host/%.c $(COMPAT) Makefile.linux | $(GAME_H)
+	@mkdir -p $(dir $@)
+	$(LCC) $(HOST_CFLAGS) -I$(APP_NATIVE)/common -I$(APP_NATIVE)/host -I../gfx/vkr -MMD -MP -c $< -o $@
 # Mach-O assembly: preprocessed as clang preprocesses a .S (without the C compat header), spelled for ELF by linux/macho_asm.py, then assembled
 $(OBJ_DIR)/host/%.S.o: %.S linux/macho_asm.py Makefile.linux | $(GAME_H)
 	@mkdir -p $(dir $@)
@@ -129,9 +166,13 @@ $(OBJ_DIR)/host/../gfx/%.S.o: ../gfx/%.S linux/macho_asm.py Makefile.linux | $(G
 	$(CC_T) -E -x assembler-with-cpp -I. -I../gfx/nvn/include -I$(dir $(GAME_H)) $< -o $@.i
 	"$(PYTHON)" linux/macho_asm.py $@.i $@.s
 	$(CC_T) -c -x assembler $@.s -o $@
-# The link: the objects in the line's order, the three libraries, the compat layer (cc.sh) and the system's zlib (album PNGs) and, on Android, AAudio and the media NDK.
-# Then the build-time check of the linked registration tables, as on the Mac
-$(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) linux/compat.c linux/dispatch.c linux/blocks.c linux/audiotoolbox.c $(COMPAT) Makefile.linux
+# GFX of the last link, rewritten only when it changes, so that switching GFX links again even when no object is newer than the binary
+GFX_STAMP = $(O)/$(GAME)/gfx
+$(GFX_STAMP): FORCE
+	@mkdir -p $(dir $@); [ "$$(cat $@ 2>/dev/null)" = "$(GFX)" ] || echo "$(GFX)" > $@
+# The link: the objects in the line's order, the three libraries, the compat layer (cc.sh) and the system's zlib (album PNGs) and, on Android, AAudio, the media NDK and the
+# window libraries of the app's front end. Then the build-time check of the linked registration tables, as on the Mac
+$(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) linux/compat.c linux/dispatch.c linux/blocks.c linux/audiotoolbox.c $(COMPAT) Makefile.linux $(GFX_STAMP)
 	$(LCC) $(CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(TARGET_LIBS)
 	$(RUN) ./$@ --check-tables || { rm -f $@; exit 1; }
 dmhost: $(HOST_BIN)

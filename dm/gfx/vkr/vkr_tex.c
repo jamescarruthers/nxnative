@@ -321,6 +321,17 @@ int vkr_reg_tex_get(int slot, vkr_reg_tex *out) {
     pthread_mutex_unlock(&g_reg_mu);
     return ok;
 }
+// DM_CTL "texlist <target>" (hle_hid.c): the textures registered in the texture pool with that NVN target, in nvn_mtl.m's line format
+void dm_gfx_texlist(int target) {
+    pthread_mutex_lock(&g_reg_mu);
+    for (int i = 0; i < g_nrtex; i++) {
+        const tex_t *t = &g_rtex[i].copy;
+        if (!g_rtex[i].live || t->d.target != target) continue;
+        VKR_LOG("[texlist] tid=%d ser=%llu target %d %ux%ux%u format %#x levels %u flags %#x storage %p size %#llx block height/depth log2 %u/%u", i, (unsigned long long)t->serial,
+                t->d.target, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, t->d.flags, (void *)t->mem, (unsigned long long)t->L.size, t->L.tileH, t->L.tileD);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+}
 void mtl_reg_samp(int id, const samp_par *p) {
     if (id < 0) return;
     pthread_mutex_lock(&g_reg_mu);

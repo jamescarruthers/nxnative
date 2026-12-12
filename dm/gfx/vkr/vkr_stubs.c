@@ -168,3 +168,20 @@ void mtl_present_test_stall(uint64_t ns) { (void)ns; VKR_NOOP("mtl_present_test_
 // Frame GPU records (DM_AB, pacing): not kept yet
 int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; (void)t1; VKR_TODO("mtl_gpu_done (per-frame GPU records)"); return -1; }
 int mtl_warm_wait(int timeout_ms) { (void)timeout_ms; VKR_NOOP("mtl_warm_wait", "no pipeline prewarm runs on Vulkan yet: nothing to wait for"); return 0; }
+
+// ---------- the host's other calls into the graphics backend (vkr.h; nvn_mtl.m's on Apple platforms) ----------
+// DM_PSO_PREBUILD=tool / export: the Metal pipeline prebuild, run in place of a game (main.c). The Vulkan pipeline cache is filled by playing (vkr_pipe.c): the run stops with exit
+// status 1, so that a script asking for a prebuild does not take an empty one for a made one
+int mtl_pso_prebuild_tool(void) {
+    const char *e = getenv("DM_PSO_PREBUILD");
+    if (!e || (strcmp(e, "tool") && strcmp(e, "export"))) return 0;
+    vkr_log("[RED] [vk] DM_PSO_PREBUILD=%s: the pipeline prebuild is the Metal backend's; the Vulkan replay has none, nothing is built", e);
+    return 2;
+}
+// DM_CTL diagnostics of the Metal backend (hle_hid.c) that have no Vulkan counterpart yet ("shot" is vkr_submit.c's, "texlist" vkr_tex.c's)
+void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; VKR_RED_ONCE("DM_CTL texraw: raw texture dumps are not implemented on Vulkan yet"); }
+void dm_gfx_texdump_next(const char *path) { (void)path; VKR_RED_ONCE("DM_CTL texdump: colour target dumps are not implemented on Vulkan yet"); }
+void dm_gfx_passdump_next(long n) { (void)n; VKR_RED_ONCE("DM_CTL passdump: pass dumps are not implemented on Vulkan yet"); }
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) { (void)key; (void)a; (void)n; (void)path; VKR_RED_ONCE("DM_CTL bufsnap: buffer snapshots after a dispatch are not implemented on Vulkan yet"); }
+void dm_gfx_restop(void) { VKR_RED_ONCE("DM_CTL restop: the Vulkan objects are not counted yet (mtl_res_counts)"); }
+void dm_gfx_memtrim(void) { VKR_RED_ONCE("DM_CTL memtrim: a memory pressure trim is not implemented on Vulkan yet"); }

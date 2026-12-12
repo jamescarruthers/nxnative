@@ -52,6 +52,20 @@ static void present_shape(uint32_t tw, uint32_t th, const int crop[4], double *w
     v = atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
 }
+// The picture's shape for the front end's layout (front.h front_picture_shape: the Android front end maps touches onto the picture with it), at every present of a texture, as
+// nvn_mtl.m present_now: reported when its width / height changes by more than 0.1 %, not on a size change of the same shape
+void vkr_present_shape_note(uint32_t tw, uint32_t th, const int crop[4]) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static double last;
+    double w, h; present_shape(tw, th, crop, &w, &h);
+    double a = w / h;
+    pthread_mutex_lock(&mu);
+    int changed = fabs(a - last) > last * 0.001;
+    if (changed) last = a;
+    pthread_mutex_unlock(&mu);
+    if (!changed) return;
+    VKR_LOG("[vk] present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a);
+    front_picture_shape((int)w, (int)h);
+}
 // x, y, w, h of the picture on a dw x dh canvas
 void vkr_present_viewport(double pw, double ph, double dw, double dh, int32_t vp[4]) {
     double s = fmin(dw / pw, dh / ph), w = round(pw * s), h = round(ph * s);

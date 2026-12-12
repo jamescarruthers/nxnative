@@ -15,6 +15,7 @@ Everything below runs on Ubuntu 24.04, x86_64. An arm64 Linux machine runs the a
 | arm64 emulation | `qemu-user-static` (`qemu-aarch64-static -L /usr/aarch64-linux-gnu`) | the unit tests, `dmhost --check-tables`, the probes' `host-check` |
 | Android NDK | r27c at `/opt/ndk/android-ndk-r27c` (`NDK=` for the host makefile, `ANDROID_NDK_HOME` for the probes) | `TARGET=android`, the probes |
 | Vulkan on the build machine | `libvulkan-dev` (the loader), `mesa-vulkan-drivers` (lavapipe) | `dm/gfx/tests/Makefile.linux check`; the replay opens `libvulkan.so.1` itself |
+| Vulkan for arm64 under qemu | an arm64 root with Ubuntu's arm64 `mesa-vulkan-drivers` and `libvulkan1`, made by `dm/gfx/tests/linux/arm64_vk_sysroot.sh <folder>` (a private apt state: the machine's packages and architectures are not touched) | `dm/gfx/tests/Makefile.linux check-qemu` |
 | Shader tools | `glslang-tools` (`glslangValidator`), `spirv-tools` (`spirv-val`) | the replay test's fixtures, `test_dmsh_spv.py` |
 | Python | `python3` with `capstone>=5,<6` and `lz4` (`pytest` to run the test files as below) | the rewriter, `linux_image.py`, the tool tests |
 
@@ -39,10 +40,11 @@ python3 -m pytest -q dm/tools/tests/test_rewrite_target.py dm/tools/tests/test_d
 
 ```sh
 make -C dm/host -f Makefile.linux GAME=010015100B514000                  # Linux arm64 (glibc)
-make -C dm/host -f Makefile.linux GAME=010015100B514000 TARGET=android   # Android, API 29, with the NDK
+make -C dm/host -f Makefile.linux GAME=010015100B514000 TARGET=android   # Android, API 29, with the NDK (what the APK packs)
+make -C dm/host -f Makefile.linux GAME=010015100B514000 GFX=null         # either target with the null replay
 ```
 
-Outputs are under `dm/host/gen/<TARGET>/` (`<GAME>/dmhost`, its objects, and the three libraries). The Linux link ends with `dmhost --check-tables` under qemu, as the Mac build runs it, and deletes the binary if it fails; the Android binary is linked but not run (a device runs `dmhost --check-tables`). This is a host without a picture: the NVN record layer hands its work to a null replay (`linux/gfx_null_linux.c`, which logs `[RED]` once for draws, compute, copies and texel reads), the front end has no window, audio goes to a silent sink (AAudio on Android), and H.264 is `[RED]` on desktop Linux (AMediaCodec on Android). The top of `dm/host/Makefile.linux` lists each Apple-only file and what stands in for it. The Mac `Makefile` is unchanged and remains the reference.
+Outputs are under `dm/host/gen/<TARGET>/` (`<GAME>/dmhost`, its objects, and the three libraries). The Linux link ends with `dmhost --check-tables` under qemu, as the Mac build runs it, and deletes the binary if it fails; the Android binary is linked but not run (a device runs `dmhost --check-tables`). `GFX` picks what the NVN record layer hands its work to: `vk` (the default on both targets) is the Vulkan replay of `dm/gfx/vkr` ([4](#4-the-vulkan-replay)), which opens `libvulkan.so.1` at run time (the link needs no Vulkan library; with no device it logs `[RED]` and only signals events and syncs); `null` is `linux/gfx_null_linux.c`, which runs each submission's buffer copies, fills and reports on the CPU, draws nothing and logs `[RED]` once for draws, compute, texture copies and texel reads. On Android the front end is the app's (`dm/android/app/native/host`, [its README](../../dm/android/app/README.md)) and presents through `vkr_front.h`; on Linux it has no window (`linux/front_linux.c`), so the replay presents offscreen (`DM_NVN_SHOT`, DM_CTL `shot`). Audio goes to a silent sink (AAudio on Android), and H.264 is `[RED]` on desktop Linux (AMediaCodec on Android). The NDK's tools come from the build machine's prebuilt folder (`NDK_HOST`, `darwin-x86_64` on a Mac: untested) and its own `llvm-ar`. The top of `dm/host/Makefile.linux` lists each Apple-only file and what stands in for it. The Mac `Makefile` is unchanged and remains the reference.
 
 ## 4. The Vulkan replay
 
@@ -50,7 +52,14 @@ Outputs are under `dm/host/gen/<TARGET>/` (`<GAME>/dmhost`, its objects, and the
 make -C dm/gfx/tests -f Makefile.linux GAME=010015100B514000 check
 ```
 
-It builds `hle_nvn.c` with the replay of `dm/gfx/vkr` in place of `nvn_mtl.m` for x86_64 (x86 copies of `hle.h`'s two arm64 pieces and of the NVN slot trampolines are generated), compiles the test's GLSL fixtures with `glslangValidator` and passes them through the chain's Vulkan output step (`dmsh_spv.py`), then runs `t_vk_nvn` once per pool backing (`DM_VK_POOL=import`, then `copy`) on whatever Vulkan driver the machine has (lavapipe here; `DM_VK_DEVICE=<n>` picks another), and `vkr_coverage.py --check`, which keeps the opcode table of `dm/gfx/vkr/VULKAN.md` current. Each run ends with `N of N checks passed (pool backing …)`. The import run saves its first frame (`DM_NVN_SHOT`), which must exist. For an arm64 binary (compile and link only), the head of `dm/gfx/tests/Makefile.linux` gives the `ARCH=aarch64 … all-bin` lines for glibc and for the NDK. What the replay implements, and what still reports `[RED]`, is in `dm/gfx/vkr/VULKAN.md`; presentation to a surface is not written.
+It builds `hle_nvn.c` with the replay of `dm/gfx/vkr` in place of `nvn_mtl.m` for x86_64 (x86 copies of `hle.h`'s two arm64 pieces and of the NVN slot trampolines are generated), compiles the test's GLSL fixtures with `glslangValidator` and passes them through the chain's Vulkan output step (`dmsh_spv.py`), then runs `t_vk_nvn` once per pool backing (`DM_VK_POOL=import`, then `copy`) on whatever Vulkan driver the machine has (lavapipe here; `DM_VK_DEVICE=<n>` picks another), and `vkr_coverage.py --check`, which keeps the opcode table of `dm/gfx/vkr/VULKAN.md` current. Each run ends with `N of N checks passed (pool backing …)`. The import run saves its first frame (`DM_NVN_SHOT`), which must exist. The test also covers what the host links from the replay beyond its interface headers: the present progress `hle_vi.c` reads, DM_CTL `shot`, the picture's shape reported to the front end, and the prebuild tool's answer. For an arm64 binary, the head of `dm/gfx/tests/Makefile.linux` gives the `ARCH=aarch64 … all-bin` lines for glibc and for the NDK; their replay objects are compiled with the host's flags (x18 reserved, the compat header). The glibc one runs here under qemu-user on Ubuntu's arm64 lavapipe, with the same checks:
+
+```sh
+dm/gfx/tests/linux/arm64_vk_sysroot.sh <folder>    # once: an arm64 root with Mesa's Vulkan drivers and the loader
+make -C dm/gfx/tests -f Makefile.linux GAME=010015100B514000 ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" VK_SYSROOT=<folder> check-qemu
+```
+
+That is as near as this machine gets to the host's own path: `dmhost` itself needs a game to reach the replay. What the replay implements, and what still reports `[RED]`, is in `dm/gfx/vkr/VULKAN.md`.
 
 ## 5. Keeping the Apple builds unchanged
 
@@ -64,7 +73,7 @@ Paths are relative to `dm/host`. It preprocesses each file for `arm64-apple-maco
 
 ## 6. Continuous integration
 
-`.github/workflows/linux-port.yml` runs on `ubuntu-24.04` for pull requests and pushes to `main` that touch the host, the graphics code, the tools, the probes or the docs: the host's unit tests under qemu, the Linux host link with `--check-tables`, the Vulkan replay check on lavapipe, and `test_rewrite_target.py`, `test_dmsh_spv.py`, `test_docs.py` and `test_env_switches.py`. It builds no translator, so `test_dmsh_spv.py`'s translator test is skipped there, and it builds neither the Android host nor the probes (no NDK on the runner).
+`.github/workflows/linux-port.yml` runs on `ubuntu-24.04` for pull requests and pushes to `main` that touch the host, the graphics code, the tools, the probes or the docs: the host's unit tests under qemu, the Linux host link with `--check-tables`, the Vulkan replay check on lavapipe, and `test_rewrite_target.py`, `test_dmsh_spv.py`, `test_docs.py` and `test_env_switches.py`. It builds no translator, so `test_dmsh_spv.py`'s translator test is skipped there, and it builds neither the Android host nor the probes (no NDK on the runner). The Linux host it links has the Vulkan replay (`GFX=vk`, the default), which needs nothing more at link time; `check-qemu` is not run there.
 
 ## 7. The probes
 
@@ -79,12 +88,13 @@ make -C dm/android/probes host-check   # va_reserve and tls_slot for glibc arm64
 
 ## 8. What is open
 
-- **Nothing has run on Android.** Neither `dmhost` nor the probes; the AAudio sink and the AMediaCodec decoder need a device. No game module has been loaded on Linux.
+- **Nothing has run on Android.** Neither `dmhost` (with the app's front end and the Vulkan replay) nor the probes; the AAudio sink, the AMediaCodec decoder and the replay's swapchain on the app's window need a device. No game module has been loaded on Linux.
+- **x18 on Linux glibc.** The host keeps x18 for the guest (`-ffixed-x18`) and Android's libraries do not use it, but glibc's and Mesa's arm64 code may; nothing restores it when a guest thread's call into the host reaches them (the Vulkan driver, through the replay, is one such path). Only an arm64 Linux run of a game would show whether this matters.
 - **No Mac or iOS build** of these changes; `apple_check.sh` is the only evidence that the Apple builds are unchanged.
 - **Thread slots in a library.** An Android app loads native code with `dlopen`; whether bionic accepts the host's initial-exec slot array there is `tls_slot`'s `so_ie` verdict ([thread slots in static TLS](../reference/rewriter.md#thread-slots-in-static-tls-on-linux-and-android)).
 - **Memory pools on the phone's GPU.** `vk_pool` decides between the import and copy backings, or a third one on `AHardwareBuffer`.
 - **Signals.** Handlers that the C library or the app's runtime install are not known to use the alternate stack the rewriter's stubs need ([signal frames below sp](../reference/rewriter.md#signal-frames-over-the-stubs-words-below-sp-on-linux)).
 - **Real-time threads.** An app may not use the deadline policy; what its audio and submit threads get instead is not measured ([time-constraint threads](../reference/threads.md#time-constraint-threads-as-sched_deadline-on-linux)).
 - **Services without a system counterpart:** TLS has no engine and LAN discovery no front end ([TLS and LAN discovery on Linux](../reference/services.md#tls-and-lan-discovery-on-linux-without-their-system-services)); there is no AAC decoder and no window.
-- **The Vulkan replay** covers part of the record stream, has no presentation and has run only on lavapipe; the shader chain's Vulkan output has not translated real game shaders ([shaders](../reference/shaders.md#vulkan-output-of-the-translation-chain)).
+- **The Vulkan replay** covers part of the record stream and has run only on lavapipe (x86_64, and arm64 under qemu-user); its presentation has run only on a headless surface; the shader chain's Vulkan output has not translated real game shaders ([shaders](../reference/shaders.md#vulkan-output-of-the-translation-chain)).
 - **Branch protection** is not enabled in any build, so the stubs' BTI landing pads are unexercised ([BTI landing pads](../reference/threads.md#bti-landing-pads-on-the-hosts-gate-stubs)).

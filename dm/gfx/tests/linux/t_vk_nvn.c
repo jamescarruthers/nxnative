@@ -14,6 +14,8 @@
 //      condition from landed reports and from reports still in flight
 //   8. compute: a dispatch writing a storage image and a storage buffer, then an indirect dispatch over the image's left half
 //   9. a geometry shader (native) that draws each triangle twice, the second mirrored
+// And the host's other calls into the replay, which the Linux and Android hosts link from dm/gfx/vkr (Makefile.linux GFX=vk): the present progress hle_vi.c reads, DM_CTL "shot"
+// (offscreen, then from a swapchain image that only the shot asks to read back), the picture's shape reported to the front end (front_picture_shape), the prebuild tool's answer
 // Usage: t_vk_nvn <fixture dir (vk_fixtures.py)> <output dir> [--cache-read]
 #include "game_profile.h"
 #include "../../nvn/hle_nvn.c"
@@ -34,6 +36,20 @@ int vkr_test_surface_headless(int width, int height);
 void vkr_test_present_readback(int on);
 void vkr_test_pipe_cache(uint64_t *loaded, uint64_t *saved, uint64_t *unsaved);
 void vkr_test_swapchain(uint32_t *w, uint32_t *h, uint64_t *presents, uint64_t *made, uint64_t *dropped);
+// what the host calls outside the replay interface headers (vkr.h)
+void mtl_present_progress(uint64_t *queued, uint64_t *done);
+int mtl_pso_prebuild_tool(void);
+void dm_gfx_shot_at(long k, const char *path);
+void dm_gfx_texlist(int target);
+extern int g_shape_w, g_shape_h;   // t_host_stubs.c: the last shape the present reported to the front end
+// The header of an image file DM_CTL "shot" wrote, once it is there (the present's completion writes it): PNG width and height from IHDR, PPM from its text header. 0 = none
+static int shot_size(const char *path, int *w, int *h) {
+    unsigned char b[32] = {0}; size_t n = 0;
+    for (int t = 0; t < 500 && n < 24; t++) { FILE *f = fopen(path, "rb"); if (f) { n = fread(b, 1, sizeof b - 1, f); fclose(f); } if (n < 24) usleep(10000); }
+    if (n >= 24 && !memcmp(b, "\x89PNG\r\n\x1a\n", 8)) { *w = b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]; *h = b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23]; return 1; }
+    if (n >= 8 && b[0] == 'P' && b[1] == '6') return sscanf((const char *)b + 2, "%d %d", w, h) == 2;
+    return 0;
+}
 #include "../../vkr/vkr_front.h"
 
 static int g_fail, g_n;
@@ -277,11 +293,29 @@ int main(int argc, char **argv) {
     vkr_write_png(path, img, W, H, W * 4);
 
     uint64_t count0 = 0; vkr_screen(NULL, NULL, NULL, NULL, &count0);
+    char shot1[1200]; snprintf(shot1, sizeof shot1, "%s/ctl_shot.png", outdir); remove(shot1);
+    dm_gfx_shot_at(1, shot1);   // DM_CTL "shot": the next present
     P(nvnQueuePresentTexture)(&q, &win, wi);
     P(nvnQueueFinish)(&q);
     uint8_t *scr = NULL; uint32_t sw = 0, sh = 0; uint64_t count1 = 0;
     for (int t = 0; t < 500 && !(vkr_screen(NULL, NULL, NULL, NULL, &count1) && count1 > count0); t++) usleep(10000);
     EXPECT("the present reached the offscreen screen", 1, vkr_screen(&scr, &sw, &sh, NULL, &count1) && count1 > count0);
+    {
+        int pw = 0, ph = 0;
+        EXPECT("DM_CTL shot: a PNG written at the next present", 1, shot_size(shot1, &pw, &ph));
+        EXPECT("DM_CTL shot: its width (the texture's)", W, pw); EXPECT("DM_CTL shot: its height", H, ph);
+        mtl_finish();
+        uint64_t pq = 0, pd = 0; mtl_present_progress(&pq, &pd);
+        EXPECT("present progress: a present made", 1, pq > 0);
+        EXPECT("present progress: every present handed on after a finish", (long long)pq, pd);
+        EXPECT("picture shape to the front end: the default 1920 wide", 1920, g_shape_w);
+        EXPECT("picture shape to the front end: 1080 high", 1080, g_shape_h);
+        dm_gfx_texlist(NVN_TEXTURE_TARGET_2D);   // DM_CTL "texlist": lines in the log only
+        EXPECT("prebuild tool: not asked, a game run", 0, mtl_pso_prebuild_tool());
+        setenv("DM_PSO_PREBUILD", "tool", 1);
+        EXPECT("prebuild tool: asked, refused with a failure (no Vulkan prebuild)", 2, mtl_pso_prebuild_tool());
+        unsetenv("DM_PSO_PREBUILD");
+    }
     if (scr) {
         EXPECT("screen width", W, sw); EXPECT("screen height", H, sh);
         // the screen is top row first: screen row r shows y = 63 - r of a lower-left target
@@ -393,6 +427,7 @@ int main(int argc, char **argv) {
             // B: a square layer (mtl_present_layer): 80x80 at x = 8
             mtl_present_layer(64, 64);
             s4 = present_grab(&q, &win, &sw4, &sh4);
+            EXPECT("square: the shape reported to the front end, width", 64, g_shape_w); EXPECT("square: the shape reported, height", 64, g_shape_h);
             if (s4) {
                 EXPECT_RGBA("square: (4, 40) left of the picture is black", 0x000000ff, pxw(s4, 96, 4, 40));
                 EXPECT_RGBA("square: (20, 70) = texel (0, 0) red", 0xff0000ff, pxw(s4, 96, 20, 70));
@@ -421,6 +456,16 @@ int main(int argc, char **argv) {
                 free(s4);
             }
             EXPECT("frames dropped", 0, dropped);
+            // DM_CTL shot with a surface and no test readback: the shot alone has the swapchain image read back (the picture as the window shows it)
+            vkr_test_present_readback(0);
+            char shot2[1200]; snprintf(shot2, sizeof shot2, "%s/ctl_shot_swap.ppm", outdir); remove(shot2);
+            dm_gfx_shot_at(1, shot2);
+            s4 = present_grab(&q, &win, &sw4, &sh4);
+            free(s4);
+            { int pw = 0, ph = 0;
+              EXPECT("DM_CTL shot from the swapchain: a PPM written", 1, shot_size(shot2, &pw, &ph));
+              EXPECT("DM_CTL shot from the swapchain: the image's width", 48, pw); EXPECT("DM_CTL shot from the swapchain: its height", 100, ph); }
+            vkr_test_present_readback(1);
             // E: the surface lost: no swapchain, presents go offscreen again
             vkr_front_surface_lost();
             EXPECT("surface lost: no window", 0, mtl_has_window());
@@ -429,6 +474,7 @@ int main(int argc, char **argv) {
             mtl_present_layer(0, 0);
             s4 = present_grab(&q, &win, &sw4, &sh4);
             EXPECT("surface lost: the offscreen screen is the texture's size", W, sw4);
+            EXPECT("the default shape reported again, width", 1920, g_shape_w); EXPECT("the default shape reported again, height", 1080, g_shape_h);
             if (s4) { EXPECT_RGBA("surface lost: offscreen (8, 55) = red", 0xff0000ff, px(s4, 8, 55)); free(s4); }
             vkr_test_present_readback(0);
         }

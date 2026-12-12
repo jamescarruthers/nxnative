@@ -1,9 +1,11 @@
-# The app's native libraries, staged for Gradle (build.gradle's jniLibs folder): make -C dm/android/app/native GAME=<base game title ID> [TRANSPORT=process|inproc]
+# The app's native libraries, staged for Gradle (build.gradle's jniLibs folder): make -C dm/android/app/native GAME=<base game title ID> [TRANSPORT=process|inproc] [GFX=vk|null]
 #   libdmapp.so   the JNI library (app/dmapp_jni.c, app/presenter.cpp), built here with the NDK
-#   libdmhost.so  the host. process (default): the dmhost executable of host.mk (Makefile.linux's host with the app's front end), packed under a library's name so that the
-#                 package installer puts it in the app's native library folder, the one place an app may run a program from. inproc: HOST_LIB=<the host built as a shared library>,
-#                 which Makefile.linux does not make yet (README.md, Host changes)
-# Outputs under $(OUT) (default ../build/native, git-ignored): jniLibs/arm64-v8a/ and the objects. The NDK is $(NDK) (default the host Makefile's); the prebuilt folder follows the machine.
+#   libdmhost.so  the host. process (default): dm/host/Makefile.linux's TARGET=android dmhost (the host with this app's front end, host/front_android.c and
+#                 host/frame_bridge_android.c, and the Vulkan replay unless GFX=null), packed under a library's name so that the package installer puts it in the app's native
+#                 library folder, the one place an app may run a program from. inproc: HOST_LIB=<the host built as a shared library>, which Makefile.linux does not make yet
+#                 (README.md, Host changes)
+# Outputs under $(OUT) (default ../build/native, git-ignored): jniLibs/arm64-v8a/ and the objects. The NDK is $(NDK) (default the host Makefile's); the prebuilt folder follows the
+# machine, and the host's build is given the same one.
 NDK ?= $(or $(ANDROID_NDK_HOME),/opt/ndk/android-ndk-r27c)
 HOSTTAG ?= $(if $(filter Darwin,$(shell uname -s)),darwin-x86_64,linux-x86_64)
 API = 29
@@ -43,9 +45,9 @@ host:
 	$(error GAME is not set: make GAME=<base game title ID>)
 else
 host: FORCE
-	$(MAKE) -C ../../../host -f Makefile.linux -f ../android/app/native/host.mk GAME=$(GAME) TARGET=android NDK=$(NDK) dmhost-app
+	$(MAKE) -C ../../../host -f Makefile.linux GAME=$(GAME) TARGET=android NDK=$(NDK) NDK_HOST=$(HOSTTAG) $(if $(GFX),GFX=$(GFX)) dmhost
 	@mkdir -p $(JNI)
-	cp ../../../host/gen/android/$(GAME)/dmhost-app $(JNI)/libdmhost.so
+	cp ../../../host/gen/android/$(GAME)/dmhost $(JNI)/libdmhost.so
 endif
 else
 host: FORCE
@@ -54,7 +56,7 @@ host: FORCE
 	cp "$(HOST_LIB)" $(JNI)/libdmhost.so
 endif
 
-# What can be checked without a phone: both transports of the JNI library build, and the host-side front end compiles against the host's headers (host.mk's rule does that)
+# What can be checked without a phone: both transports of the JNI library build (the host, with the front end compiled against the host's headers, is the host target's)
 check:
 	$(MAKE) TRANSPORT=process OUT=$(OUT)/check app
 	$(MAKE) TRANSPORT=inproc OUT=$(OUT)/check app

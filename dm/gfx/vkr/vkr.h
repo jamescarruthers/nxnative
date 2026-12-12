@@ -222,6 +222,8 @@ void vkr_swap_present(vkr_swap_frame *f, uint64_t fence, pthread_mutex_t *queue_
 int vkr_present_has_surface(void);
 int vkr_present_wants_readback(void);
 int vkr_present_crop(uint32_t tw, uint32_t th, const int crop[4], int32_t r[4]);
+void vkr_present_shape_note(uint32_t tw, uint32_t th, const int crop[4]);   // the picture's shape to the front end (front_picture_shape) when it changes
+void front_picture_shape(int w, int h);   // the host's front end (front.h; front_linux.c, the Android app's front_android.c)
 
 // ---------- replay (vkr_exec.c) ----------
 void vkr_exec_end_pass(void);                     // close the open render pass (before a transfer, a barrier, a submission's end)
@@ -239,3 +241,16 @@ void vkr_image_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspec
 // ---------- images written out (vkr_shot.c) ----------
 int vkr_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h, size_t row);
 int vkr_write_ppm(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h, size_t row);
+
+// ---------- what the host calls outside the replay interface headers (nvn_mtl.m defines these on Apple platforms; the Linux host links them from here) ----------
+void mtl_present_progress(uint64_t *queued, uint64_t *done);   // hle_vi.c ListFrameHistory: the last present ticket made, and the last one handed on (vkr_submit.c)
+int mtl_pso_prebuild_tool(void);                              // main.c: DM_PSO_PREBUILD=tool / export, the Metal pipeline prebuild; 0 = not a tool run (vkr_stubs.c)
+// DM_CTL commands (hle_hid.c)
+void dm_gfx_shot_at(long k, const char *path);                // "shot": the picture of the k-th present from now, PNG (PPM for a .ppm path) (vkr_submit.c)
+void dm_gfx_texlist(int target);                              // "texlist": the registered textures of that NVN target, one line each (vkr_tex.c)
+void dm_gfx_texraw(uint64_t serial, const char *path);        // the Metal backend's diagnostics, not on Vulkan yet: a red line each (vkr_stubs.c)
+void dm_gfx_texdump_next(const char *path);
+void dm_gfx_passdump_next(long n);
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path);
+void dm_gfx_restop(void);
+void dm_gfx_memtrim(void);

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build the Android app of one game (dm/android/app/README.md): the host for Android with the app's front end, the app's JNI library, then the APK with Gradle.
-# Usage: scripts/build_apk.sh --game <base game title ID> [--transport process|inproc] [--release] [--lint] [--out <folder>]
+# Build the Android app of one game (dm/android/app/README.md): the host for Android (dm/host/Makefile.linux TARGET=android: the app's front end and the Vulkan replay linked in),
+# the app's JNI library, then the APK with Gradle.
+# Usage: scripts/build_apk.sh --game <base game title ID> [--transport process|inproc] [--gfx vk|null] [--release] [--lint] [--out <folder>]
+#   --gfx null: the host without a picture (Makefile.linux GFX=null, the null replay); default vk
 #   (GAME=<title ID> in the environment works as --game, as for make -C dm/host and build_ipa.sh)
 # The APK is debug-signed by default (the Android SDK's debug key, made on first use in the Android user folder below): installable by sideloading, never for a store. --release
 # builds it unsigned (sign it yourself before installing). It holds no game files: the game folder goes on the phone separately (README.md, "Game files").
@@ -17,15 +19,16 @@ repo="$(cd "$here/.." && pwd)"
 app="$repo/dm/android/app"
 die() { echo "build_apk: $*" >&2; exit 1; }
 
-game="${GAME:-}" transport=process variant=debug lint=0 out="$app/build/out"
+game="${GAME:-}" transport=process gfx=vk variant=debug lint=0 out="$app/build/out"
 while [ $# -gt 0 ]; do
     case "$1" in
         --game) game="${2:?--game needs a title ID}"; shift 2 ;;
         --transport) transport="${2:?--transport needs process or inproc}"; shift 2 ;;
+        --gfx) gfx="${2:?--gfx needs vk or null}"; shift 2 ;;
         --release) variant=release; shift ;;
         --lint) lint=1; shift ;;
         --out) out="${2:?--out needs a folder}"; shift 2 ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) die "unknown argument $1 (--help)" ;;
     esac
 done
@@ -40,6 +43,7 @@ game="$(printf '%s' "$game" | tr a-f A-F)"
 label="$("$py" "$repo/dm/games/game.py" list | awk -F'\t' -v g="$game" '$1 == g { print $3 }')"
 [ -n "$label" ] || die "no profile dm/games/$game (dm/games/game.py list names them)"
 case "$transport" in process|inproc) ;; *) die "--transport must be process or inproc" ;; esac
+case "$gfx" in vk|null) ;; *) die "--gfx must be vk or null" ;; esac
 
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/ndk/android-ndk-r27c}"
 [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ] || die "no NDK at $ANDROID_NDK_HOME (set ANDROID_NDK_HOME)"
@@ -52,9 +56,9 @@ gradle="${GRADLE:-$(command -v gradle || true)}"
 export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$app/.gradle-home}"
 export ANDROID_USER_HOME="${ANDROID_USER_HOME:-$app/.android-home}"
 
-echo "== native: the host ($game, $transport transport) and the JNI library"
+echo "== native: the host ($game, $transport transport, $gfx graphics) and the JNI library"
 jni="$app/build/native/$game-$transport"
-make -C "$app/native" GAME="$game" TRANSPORT="$transport" NDK="$ANDROID_NDK_HOME" OUT="$jni"
+make -C "$app/native" GAME="$game" TRANSPORT="$transport" GFX="$gfx" NDK="$ANDROID_NDK_HOME" OUT="$jni"
 for f in libdmapp.so libdmhost.so; do [ -s "$jni/jniLibs/arm64-v8a/$f" ] || die "native build made no $f"; done
 
 echo "== APK ($variant)"

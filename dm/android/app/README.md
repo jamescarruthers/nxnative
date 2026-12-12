@@ -1,6 +1,6 @@
 # The Android app
 
-The app shell of the Android port: an activity that owns a `SurfaceView` and hands its window to the host, the activity's lifecycle, controllers and touch, the game folder, and the native glue between them. It builds here into a debug-signed APK (`scripts/build_apk.sh`); **no phone has run it yet**. The host it packs is the Android host of [`dm/host/Makefile.linux`](../../host/Makefile.linux) with this app's front end linked in; until that host links the Vulkan replay ([`dm/gfx/vkr`](../../gfx/vkr/VULKAN.md)), the game runs with sound, input and lifecycle but shows no picture.
+The app shell of the Android port: an activity that owns a `SurfaceView` and hands its window to the host, the activity's lifecycle, controllers and touch, the game folder, and the native glue between them. It builds here into a debug-signed APK (`scripts/build_apk.sh`); **no phone has run it yet**. The host it packs is the Android host of [`dm/host/Makefile.linux`](../../host/Makefile.linux) (`TARGET=android`), which links this app's front end and the Vulkan replay ([`dm/gfx/vkr`](../../gfx/vkr/VULKAN.md)); built with `GFX=null` (`scripts/build_apk.sh --gfx null`) it has the null replay instead, and the game runs with sound, input and lifecycle but shows no picture.
 
 Target: arm64 phones with Android 13 or later (built for API 29 and up, as the host), Vulkan 1.3, 4 KB pages; the first is a Snapdragon 8 Gen 2.
 
@@ -43,9 +43,8 @@ Not yet asked by any probe, and needed for `process`: that a program run from th
 | [`NativeHost.java`](src/main/java/nxnative/android/NativeHost.java) | the JNI surface |
 | [`native/common/dmfront_proto.h`](native/common/dmfront_proto.h) | the records between app and host |
 | [`native/app/dmapp_jni.c`](native/app/dmapp_jni.c), [`presenter.cpp`](native/app/presenter.cpp) | `libdmapp.so`: starting the host in either transport, the records, and (process) showing the host's pictures with `ASurfaceTransaction` |
-| [`native/host/front_android.c`](native/host/front_android.c), [`frame_bridge_android.c`](native/host/frame_bridge_android.c) | linked into the host: the front end ([`front.h`](../../host/front.h)) in place of `linux/front_linux.c`, and (process) the `AImageReader` window and the picture hand-off |
-| [`native/host.mk`](native/host.mk) | read after `Makefile.linux`: its host, relinked with the two files above (interim, [Host changes](#host-changes)) |
-| [`native/Makefile`](native/Makefile) | both libraries, staged under `build/native/<title ID>-<transport>/jniLibs` for Gradle; `make check` builds both transports of the JNI library |
+| [`native/host/front_android.c`](native/host/front_android.c), [`frame_bridge_android.c`](native/host/frame_bridge_android.c) | linked into the host by `Makefile.linux` on `TARGET=android`: the front end ([`front.h`](../../host/front.h)) in place of `linux/front_linux.c`, and (process) the `AImageReader` window and the picture hand-off |
+| [`native/Makefile`](native/Makefile) | both libraries, staged under `build/native/<title ID>-<transport>/jniLibs` for Gradle (the host is `Makefile.linux`'s `gen/android/<title ID>/dmhost`); `make check` builds both transports of the JNI library |
 
 ## Building
 
@@ -53,14 +52,15 @@ Not yet asked by any probe, and needed for `process`: that a program run from th
 scripts/build_apk.sh --game 010015100B514000            # debug-signed: build/out/<title ID>.apk
 scripts/build_apk.sh --game <id> --lint                 # and Android lint (no issues at present)
 scripts/build_apk.sh --game <id> --release              # unsigned
+scripts/build_apk.sh --game <id> --gfx null             # the host with the null replay (no picture; Makefile.linux GFX=null)
 scripts/build_apk.sh --game <id> --transport inproc     # stops: needs the host as a shared library (HOST_LIB, Host changes)
 ```
 
 It needs the NDK r27c (`ANDROID_NDK_HOME`), an Android SDK with `platforms;android-35` and build-tools (`ANDROID_HOME`), a JDK 17 or later and Gradle 8.13 or later (no wrapper is checked in). The first build downloads the Android Gradle Plugin from Google's Maven repository and its libraries from Maven Central into `.gradle-home/` beside this file; the debug key is made in `.android-home/` (both git-ignored, kept out of the home folder). A build on another machine has another debug key: uninstall before installing its APK over one from elsewhere.
 
-The host's `Makefile.linux` runs on Linux only (its NDK path is `linux-x86_64`; [Host changes](#host-changes)), so the APK is built on Linux for now; this app's own Makefile picks the NDK's `darwin-x86_64` tools on a Mac.
+Both makefiles take the NDK's tools from the build machine's prebuilt folder (`linux-x86_64`, or `darwin-x86_64` on a Mac; `NDK_HOST` / `HOSTTAG` override it) and `Makefile.linux` takes the NDK's own `llvm-ar` for `TARGET=android`, so the APK should build on a Mac too; that has not been tried (no Mac here).
 
-The APK's libraries are stripped; the host with its symbols, for a crash's addresses, stays at `dm/host/gen/android/<title ID>/dmhost-app`.
+The APK's libraries are stripped; the host with its symbols, for a crash's addresses, stays at `dm/host/gen/android/<title ID>/dmhost`.
 
 Installing: `adb install -r build/out/<title ID>.apk` (debug-signed, sideloading only; the repository never signs with a real key).
 
@@ -89,22 +89,22 @@ It is looked for in the app's internal storage (`files/game`, where "Import a ga
 
 ## Host changes
 
-What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script; none is made here.
+What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script. Items 1, 2 and 4 are made; the rest are open.
 
-1. **Link the Android front end in `Makefile.linux`** (`dm/host`): on `TARGET=android`, link `../android/app/native/host/front_android.c` and `frame_bridge_android.c` (include paths `../android/app/native/common`, `../android/app/native/host`, `../gfx/vkr`) in place of `linux/front_linux.c`, and add `-landroid -lnativewindow` to `TARGET_LIBS`. Then [`native/host.mk`](native/host.mk) goes and the app packs `gen/android/<GAME>/dmhost`. Until then `host.mk` relies on `Makefile.linux`'s variable names (`HOST_OBJ`, `OBJ_DIR`, `LCC`, `HOST_CFLAGS`, `TARGET_LIBS`, `O`, the three library variables).
-2. **Link the Vulkan replay on Android** (`dm/gfx/vkr` in place of `linux/gfx_null_linux.c`): the front end calls the three functions of [`vkr_front.h`](../../gfx/vkr/vkr_front.h) and has weak stand-ins for them until then. What the app expects of them:
-   - `vkr_front_surface_lost` with no surface does nothing (the process transport calls it before every new reader).
-   - On an `AImageReader` window (process transport) the swapchain format is `VK_FORMAT_R8G8B8A8_UNORM` or `_SRGB`: the reader is `AIMAGE_FORMAT_RGBA_8888` and refuses other formats (HDR would need a reader of another format). Its present mode is FIFO; the pacing comes back through the reader's free images.
-   - The picture is drawn as the largest rectangle of its shape (`front_picture_shape`), centred: the front end maps touches with that rule.
-   - `front_window_covered()` is 1 while there is no surface or the activity is stopped; frames finished then are dropped, as `vkr_front.h` says.
+1. **Made: the Android front end in `Makefile.linux`** (`dm/host`): on `TARGET=android` it links `native/host/front_android.c` and `frame_bridge_android.c` (include paths `native/common`, `native/host`, `dm/gfx/vkr`) in place of `linux/front_linux.c`, with `-landroid -lnativewindow`, and the app packs its `gen/android/<GAME>/dmhost`.
+2. **Made: the Vulkan replay on Android** (`Makefile.linux` `GFX=vk`, the default; `dm/gfx/vkr` in place of `linux/gfx_null_linux.c`): the front end's calls reach [`vkr_front.h`](../../gfx/vkr/vkr_front.h)'s three functions (its weak stand-ins answer only in a `GFX=null` host). What the app expects of them, and where it stands (none of it has run on a phone):
+   - `vkr_front_surface_lost` with no surface does nothing (the process transport calls it before every new reader): holds (it drops a surface only when there is one).
+   - On an `AImageReader` window (process transport) the swapchain format is `VK_FORMAT_R8G8B8A8_UNORM` or `_SRGB`: the reader is `AIMAGE_FORMAT_RGBA_8888` and refuses other formats (HDR would need a reader of another format). Its present mode is FIFO; the pacing comes back through the reader's free images. The replay prefers the RGBA formats and asks for FIFO; whether the driver offers them on a reader's window is unverified.
+   - The picture is drawn as the largest rectangle of its shape, centred, and the replay reports that shape to `front_picture_shape` when it changes, as `nvn_mtl.m` does: the front end maps touches with that rule.
+   - `front_window_covered()` is 1 while there is no surface or the activity is stopped. The replay does not read it: frames finished while the window is gone go to the offscreen screen, as `vkr_front.h` says, which costs a copy each.
 3. **The host as a shared library**, only for `inproc`: `main.c` built with `-Dmain=dm_main` (as `dm/ios` does), linked `-shared`, exporting `dm_main`, `dmf_host_post` and `dmf_host_set_sink`; and the thread-slot scheme the phone test picks (rewriter `DM_TARGET=linux` stubs, `loader.c`'s key page, `dm.h` `dm_slot`).
-4. **`Makefile.linux` on a Mac**: the NDK's prebuilt folder is hard-coded as `linux-x86_64` (`darwin-x86_64` on macOS), and `llvm-ar` is taken from `PATH` (the NDK has one in the same folder).
+4. **Made, untested on a Mac: `Makefile.linux` on a Mac**: the NDK's prebuilt folder follows the build machine (`NDK_HOST`: `darwin-x86_64` on macOS), and `TARGET=android` takes the NDK's own `llvm-ar`. `TARGET=linux` still needs a cross toolchain for aarch64 Linux (`clang --target=aarch64-linux-gnu` with a sysroot) and `llvm-ar`, which a Mac does not have by default.
 5. **The NSP script's Android output**: the game folder above (`dm/`, `romfs.img`, `aoc/`, `shaders/vk/`, `font/`) for a phone, as it now makes the iPhone's `Documents` files.
 6. **Background sound**: the AudioUnit on AAudio keeps its stream open while the activity is stopped (the guest clock is frozen, so it plays nothing new); `front_ios.m` mutes in the background. A front-end hook to pause the stream would save power.
 
 ## Unverified
 
-Everything that needs a phone: the transports themselves (fork and exec from the native library folder, the sockets, `AHardwareBuffer_sendHandleToUnixSocket` on a `SOCK_SEQPACKET` socket, a swapchain on an `AImageReader` window, `ASurfaceTransaction` presenting, the release fences), Vulkan, AAudio and `AMediaCodec` in a child process, the phantom process killer, controller mappings on real pads (Nintendo pads through the kernel's `hid-nintendo`: by position assumed), the display's size and refresh rate as the host reads them, and the SAF import of a many-GB folder (no progress bar beyond a count; it copies through internal storage). What was checked here: the APK builds and lint reports no issues; both transports of the JNI library build with `-Werror`; the front end compiles with the host's own flags and the host links with it.
+Everything that needs a phone: the transports themselves (fork and exec from the native library folder, the sockets, `AHardwareBuffer_sendHandleToUnixSocket` on a `SOCK_SEQPACKET` socket, a swapchain on an `AImageReader` window, `ASurfaceTransaction` presenting, the release fences), Vulkan, AAudio and `AMediaCodec` in a child process, the phantom process killer, controller mappings on real pads (Nintendo pads through the kernel's `hid-nintendo`: by position assumed), the display's size and refresh rate as the host reads them, and the SAF import of a many-GB folder (no progress bar beyond a count; it copies through internal storage). What was checked here: the APK builds and lint reports no issues; both transports of the JNI library build with `-Werror`; the front end compiles with the host's own flags and the host links with it and the Vulkan replay; the replay itself passes its tests on Mesa's lavapipe, on x86_64 and on arm64 under qemu-user ([VULKAN.md](../../gfx/vkr/VULKAN.md)).
 
 ## Open
 

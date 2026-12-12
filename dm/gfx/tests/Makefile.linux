@@ -12,9 +12,13 @@ ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),all)),)
 $(error GAME is not set: make -f Makefile.linux GAME=<base game title ID>: $(shell python3 ../../games/game.py list 2>/dev/null | awk -F'\t' '{printf "%s  ", $$1}'))
 endif
 endif
-# A cross build for arm64 (compile and link only: nothing to run it on here):
+# A cross build for arm64, its replay compiled with the host's flags (dm/host/Makefile.linux: x18 reserved, the compat header), so it is the code the arm64 host links:
 #   make -f Makefile.linux GAME=<id> ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" all-bin
 #   make -f Makefile.linux GAME=<id> ARCH=aarch64 B=build/android-arm64 CC=<NDK>/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang all-bin
+# and the glibc one run under qemu-user on an arm64 Mesa (lavapipe and the Vulkan loader for arm64, in a folder linux/arm64_vk_sysroot.sh makes; the machine's own packages
+# are not touched), the same checks as check:
+#   linux/arm64_vk_sysroot.sh <folder>
+#   make -f Makefile.linux GAME=<id> ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" VK_SYSROOT=<folder> check-qemu
 ARCH ?= $(shell uname -m)
 B = build/linux-$(ARCH)
 CC = clang
@@ -35,6 +39,10 @@ THUNKS = $(B)/nvn_thunks.o $(B)/nvn_entry.o
 endif
 CFLAGS = -std=gnu11 $(OPT) $(WARN) -fblocks -D_GNU_SOURCE -I$(HOSTL)/include $(COMPAT) -I../nvn/include -I$(GEN) -I$(VKH)
 VKFLAGS = -std=gnu11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare -D_GNU_SOURCE -I../nvn/include -I$(GEN) -I$(VKH)
+# arm64: the replay as dm/host/linux/cc.sh compiles it into the host (x18 reserved, the compat header)
+ifneq ($(ARCH),x86_64)
+VKFLAGS += -fblocks -I$(HOSTL)/include $(COMPAT)
+endif
 
 # bionic has pthreads in libc and no libpthread
 LIBS = $(if $(findstring android,$(CC)),-ldl -lm,-lpthread -ldl -lm)
@@ -46,7 +54,7 @@ HOST_SRC = $(HOSTL)/compat.c $(HOSTL)/dispatch.c $(HOSTL)/blocks.c
 GFX_H = $(wildcard ../nvn/*.h ../nvn/*.inc ../tex/*.h) ../../host/hle.h $(GEN)/game_profile.h
 OBJ = $(patsubst ../%.c,$(B)/obj/%.o,$(VKR_SRC) $(NVN_SRC)) $(patsubst $(HOSTL)/%.c,$(B)/obj/hostl/%.o,$(HOST_SRC)) $(B)/obj/t_host_stubs.o $(B)/obj/t_vk_host.o $(THUNKS)
 
-.PHONY: all all-bin check clean fixtures
+.PHONY: all all-bin check check-qemu clean fixtures
 all: $(B)/t_vk_nvn $(B)/fx/.stamp
 all-bin: $(B)/t_vk_nvn
 
@@ -72,7 +80,7 @@ $(B)/fx/.stamp: linux/vk_fixtures.py ../tools/dmsh_spv.py
 	@touch $@
 fixtures: $(B)/fx/.stamp
 
-$(B)/obj/vkr/%.o: ../vkr/%.c $(VKR_H) $(GFX_H)
+$(B)/obj/vkr/%.o: ../vkr/%.c $(VKR_H) $(GFX_H) Makefile.linux
 	@mkdir -p $(dir $@)
 	$(CC) $(VKFLAGS) -c -o $@ $<
 $(B)/obj/nvn/%.o: ../nvn/%.c $(GFX_H) $(OVERLAY_DEP)
@@ -101,12 +109,24 @@ $(B)/t_vk_nvn: $(B)/obj/t_vk_nvn.o $(OBJ)
 # Each pool backing (DM_VK_POOL) in its own run: import (VK_EXT_external_memory_host) and copy (explicit upload / download at submission boundaries)
 # The import run also saves its first presented frame with DM_NVN_SHOT, which must then exist
 # The pipeline cache (DM_PSO_ARCHIVE): the import run starts from an empty folder and writes it, the copy run reads that file (--cache-read)
+# TRUN: what runs the test (empty: this machine; check-qemu: qemu-user on VK_SYSROOT)
 check: all
 	rm -rf $(B)/out-import/shot-0.ppm $(B)/pso
-	DM_VK_POOL=import DM_PSO_ARCHIVE=$(B)/pso DM_NVN_SHOT=0:$(B)/out-import/shot-0.ppm $(B)/t_vk_nvn $(B)/fx $(B)/out-import
+	DM_VK_POOL=import DM_PSO_ARCHIVE=$(B)/pso DM_NVN_SHOT=0:$(B)/out-import/shot-0.ppm $(TRUN) $(B)/t_vk_nvn $(B)/fx $(B)/out-import
 	test -s $(B)/out-import/shot-0.ppm
-	DM_VK_POOL=copy DM_PSO_ARCHIVE=$(B)/pso $(B)/t_vk_nvn $(B)/fx $(B)/out-copy --cache-read
+	DM_VK_POOL=copy DM_PSO_ARCHIVE=$(B)/pso $(TRUN) $(B)/t_vk_nvn $(B)/fx $(B)/out-copy --cache-read
 	python3 ../vkr/vkr_coverage.py --check
+# The guest's library path and the ICD file are paths inside VK_SYSROOT (qemu-user's -L prefixes the guest's absolute paths with it)
+check-qemu: TRUN = LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json qemu-aarch64-static -L $(VK_SYSROOT)
+check-qemu: check
+ifneq ($(filter check-qemu,$(MAKECMDGOALS)),)
+ifneq ($(ARCH),aarch64)
+$(error check-qemu runs the arm64 build: ARCH=aarch64 CC="clang --target=aarch64-linux-gnu")
+endif
+ifeq ($(wildcard $(VK_SYSROOT)/usr/share/vulkan/icd.d/lvp_icd.json),)
+$(error check-qemu needs VK_SYSROOT=<an arm64 root with Mesa's lavapipe>: linux/arm64_vk_sysroot.sh <folder> makes one)
+endif
+endif
 
 clean:
 	rm -rf $(B)

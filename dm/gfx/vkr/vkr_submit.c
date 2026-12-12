@@ -340,7 +340,35 @@ uint64_t vkr_readback_image(vkr_tex *x, unsigned level, unsigned layer0, const N
 static pthread_mutex_t g_scr_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_scr; static uint32_t g_scr_w, g_scr_h; static uint64_t g_scr_frame, g_scr_count;
 static uint64_t g_frame;
-typedef struct { vkr_buffer b; uint32_t w, h; VkFormat f; int flip; uint64_t frame; } present_job;
+typedef char shot_path[1024];
+typedef struct { vkr_buffer b; uint32_t w, h; VkFormat f; int flip; uint64_t frame; shot_path *shots; int nshots; } present_job;
+// DM_CTL "shot <path>" (dm_gfx_shot_at): a request names the k-th present from now, counted as nvn_mtl.m counts them (every mtl_present); the present it falls due at reads its
+// picture back (the swapchain image with a surface, else the offscreen copy) and its completion writes the file
+enum { SHOTQ_MAX = 8 };
+static struct { uint64_t at; shot_path path; } g_shotq[SHOTQ_MAX];
+static int g_nshotq; static uint64_t g_present_n;   // under g_scr_mu
+void dm_gfx_shot_at(long k, const char *path) {
+    pthread_mutex_lock(&g_scr_mu);
+    if (g_nshotq < SHOTQ_MAX) { g_shotq[g_nshotq].at = g_present_n + (uint64_t)(k > 0 ? k : 0); snprintf(g_shotq[g_nshotq].path, sizeof g_shotq[0].path, "%s", path); g_nshotq++; }
+    else VKR_LOG("[RED] [vk] more than %d screenshot requests; dropping %s", SHOTQ_MAX, path);
+    pthread_mutex_unlock(&g_scr_mu);
+}
+static int shots_due(shot_path **out) {   // counts this present and takes the requests due at it (*out: malloc'd, the caller's)
+    pthread_mutex_lock(&g_scr_mu);
+    uint64_t n = ++g_present_n; int k = 0; *out = NULL;
+    for (int i = 0; i < g_nshotq;) {
+        if (n < g_shotq[i].at) { i++; continue; }
+        shot_path *o = realloc(*out, (size_t)(k + 1) * sizeof *o);
+        if (o) { *out = o; memcpy(o[k++], g_shotq[i].path, sizeof *o); }
+        g_shotq[i] = g_shotq[--g_nshotq];
+    }
+    pthread_mutex_unlock(&g_scr_mu);
+    return k;
+}
+static void shots_fail(shot_path *p, int n, const char *why) {
+    for (int i = 0; i < n; i++) VKR_LOG("[RED] [vk] DM_CTL shot %s not written: %s", p[i], why);
+    free(p);
+}
 static float half_to_float(uint16_t h) {
     uint32_t s = (uint32_t)(h >> 15) << 31, e = h >> 10 & 31, m = h & 0x3ff, v;
     if (!e) { if (!m) v = s; else { e = 113; while (!(m & 0x400)) { m <<= 1; e--; } v = s | e << 23 | (m & 0x3ff) << 13; } }
@@ -372,6 +400,12 @@ static void present_done(void *arg) {
     free(g_scr); g_scr = out; g_scr_w = j->w; g_scr_h = j->h; g_scr_frame = j->frame; g_scr_count++;
     pthread_mutex_unlock(&g_scr_mu);
     shot_maybe(out, j->w, j->h, j->frame);
+    for (int i = 0; i < j->nshots; i++) {
+        size_t n = strlen(j->shots[i]);
+        int ok = n > 4 && !strcmp(j->shots[i] + n - 4, ".ppm") ? vkr_write_ppm(j->shots[i], out, j->w, j->h, (size_t)j->w * 4) : vkr_write_png(j->shots[i], out, j->w, j->h, (size_t)j->w * 4);
+        VKR_LOG("[vk] DM_CTL shot: frame %llu %s %s (%ux%u)", (unsigned long long)j->frame, ok ? "saved as" : "[RED] could not be saved as", j->shots[i], j->w, j->h);
+    }
+    free(j->shots);
     if (j->b.map) vkUnmapMemory(g_vk.dev, j->b.mem);
     vkr_defer_destroy_buffer(j->b.buf, j->b.mem);   // its submission has completed: no GPU work uses it
     free(j);
@@ -384,21 +418,28 @@ static int screen_bpp(VkFormat f) {
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], unsigned flags, uint64_t *copy) {
     VKR_PARTIAL("mtl_present", "a swapchain on the front end's surface, else offscreen (vkr_screen); no HDR; pacing past one refresh by waiting before the acquire");
     if (copy) *copy = 0;
-    if (!vkr_init() || !g_up) return mtl_sub_commit();
+    shot_path *due; int ndue = shots_due(&due);
+    if (!vkr_init() || !g_up) { if (ndue) shots_fail(due, ndue, "there is no Vulkan device"); return mtl_sub_commit(); }
     vkr_tex *x = vkr_tex_get(t);
+    if (x) vkr_present_shape_note(x->t.d.width, x->t.d.height, crop);
     if (flags & PRESENT_VI_HDR) VKR_RED_ONCE("HDR presents are shown as SDR");
     VkFormat f = x ? x->fmt : VK_FORMAT_UNDEFINED;
     int flip = (flags & PRESENT_ORIGIN_LL) != 0;
     if (x && vkr_present_has_surface()) {
         vkr_swap_frame sf;
-        if (!vkr_swap_acquire(&sf, f, period_s)) return mtl_sub_commit();   // no image to present to (a minimized window, a failed acquire): the frame is dropped
+        if (!vkr_swap_acquire(&sf, f, period_s)) {   // no image to present to (a minimized window, a failed acquire): the frame is dropped
+            if (ndue) shots_fail(due, ndue, "the frame was dropped (no swapchain image)");
+            return mtl_sub_commit();
+        }
         const char *shot = getenv("DM_NVN_SHOT");
-        int rb = sf.readback && (vkr_present_wants_readback() || (shot && *shot)) && screen_bpp(sf.fmt) == 4;
+        int rb = sf.readback && (vkr_present_wants_readback() || (shot && *shot) || ndue) && screen_bpp(sf.fmt) == 4;
         present_job *j = NULL;
         if (rb) {
             j = calloc(1, sizeof *j); j->w = sf.w; j->h = sf.h; j->f = sf.fmt; j->flip = 0; j->frame = g_frame;
             if (!vkr_buffer_make(&j->b, (VkDeviceSize)j->w * j->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { free(j); j = NULL; rb = 0; }
         }
+        if (j) { j->shots = due; j->nshots = ndue; }
+        else if (ndue) shots_fail(due, ndue, "the swapchain image cannot be read back (no transfer-source use, or not 8 bits a channel)");
         sub_open();
         VkCommandBuffer cb = g_open->cb;
         vkr_exec_end_pass();
@@ -418,14 +459,22 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], unsigne
         return fence;
     }
     int32_t r[4];
-    if (x && !vkr_present_crop(x->t.d.width, x->t.d.height, crop, r)) return mtl_sub_commit();
+    if (x && !vkr_present_crop(x->t.d.width, x->t.d.height, crop, r)) { if (ndue) shots_fail(due, ndue, "the crop rectangle is empty"); return mtl_sub_commit(); }
     int bpp = screen_bpp(f);
     if (f == VK_FORMAT_A2B10G10R10_UNORM_PACK32) VKR_RED_ONCE("an RGB10A2 window is shown as if it were RGBA8");
-    if (!x || !bpp) { if (x) VKR_RED_ONCE("presenting a window texture of Vulkan format %d is not written", f); return mtl_sub_commit(); }
+    if (!x || !bpp) {
+        if (x) VKR_RED_ONCE("presenting a window texture of Vulkan format %d is not written", f);
+        if (ndue) shots_fail(due, ndue, "the window texture has no picture to read");
+        return mtl_sub_commit();
+    }
     if (x && crop && (crop[2] || crop[3])) VKR_RED_ONCE("the offscreen present shows the crop rectangle at its own size (no picture shape: that is the swapchain's)");
     present_job *j = calloc(1, sizeof *j);
     j->w = (uint32_t)r[2]; j->h = (uint32_t)r[3]; j->f = f; j->flip = flip; j->frame = g_frame;
-    if (!vkr_buffer_make(&j->b, (VkDeviceSize)j->w * j->h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { free(j); return mtl_sub_commit(); }
+    if (!vkr_buffer_make(&j->b, (VkDeviceSize)j->w * j->h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        free(j); if (ndue) shots_fail(due, ndue, "no host-visible buffer for the readback");
+        return mtl_sub_commit();
+    }
+    j->shots = due; j->nshots = ndue;
     sub_open();
     VkCommandBuffer cb = g_open->cb;
     vkr_exec_end_pass();
@@ -452,6 +501,9 @@ void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) { (void)copy; vkr_
 int mtl_present_texture_ready(uint64_t ticket, uint64_t copy) { (void)copy; return atomic_load(&g_done) >= ticket; }
 int mtl_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns) { return wait_until(ticket, timeout_ns); }
 void mtl_present_flush(void) { mtl_finish(); }
+// A present's ticket is its submission's fence (mtl_present), handed on when that submission completed: with a surface its vkQueuePresentKHR is queued by then (vkr_swap_present),
+// without one its picture is the offscreen screen
+void mtl_present_progress(uint64_t *queued, uint64_t *done) { *queued = mtl_last_fence(); *done = mtl_completed_fence(); }
 void mtl_set_frame(uint64_t f) { g_frame = f; }
 
 // DM_NVN_SHOT=<frame>[,<frame>...]:<path>: the presented picture of those frames (%d in the path = the frame), PNG, or PPM when the path ends in .ppm

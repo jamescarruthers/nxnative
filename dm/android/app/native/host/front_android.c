@@ -28,8 +28,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// The Vulkan replay's front-end entry points (dm/gfx/vkr/vkr_front.h). Until the host links dm/gfx/vkr in place of linux/gfx_null_linux.c, these weak stand-ins keep the link
-// whole: the app then runs the game with input, sound and lifecycle and shows no picture, which the log says once
+// The Vulkan replay's front-end entry points (dm/gfx/vkr/vkr_front.h), which the host links by default (Makefile.linux GFX=vk). A host built with GFX=null (linux/gfx_null_linux.c)
+// has none: these weak stand-ins then keep the link whole, and the app runs the game with input, sound and lifecycle and shows no picture, which the log says once
 static _Atomic int g_no_replay_said;
 __attribute__((weak)) int vkr_front_surface_android(void *anative_window, int width, int height) {
     (void)anative_window; (void)width; (void)height;
