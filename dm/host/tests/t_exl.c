@@ -154,8 +154,8 @@ int main(void) {
 #ifdef __APPLE__
     uint8_t *span = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 #else
-    // Linux can alias only shared memory (linux/include/mach/mach.h vm_remap): the modules' span is shared here, as the Linux loader must map it
-    uint8_t *span = mmap(NULL, total, PROT_NONE, MAP_SHARED | MAP_ANON, -1, 0);
+    // Linux aliases a file's pages (linux/include/mach/mach.h vm_remap): the modules' span is a memfd registered for aliasing, as loader.c's image_mmap maps a module
+    int span_fd = dm_linux_memfd("t_exl", total); uint8_t *span = span_fd < 0 ? MAP_FAILED : mmap(NULL, total, PROT_NONE, MAP_SHARED, span_fd, 0); assert(span != MAP_FAILED && !dm_linux_vm_share(span, total, span_fd, 0)); close(span_fd);
 #endif
     assert(span != MAP_FAILED);
     g_test_rtld_slot = span;

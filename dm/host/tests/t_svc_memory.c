@@ -1299,3 +1299,11 @@ int main(int argc, char **argv) {
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }
+#ifdef __linux__
+// The open file limit, raised before main as dmhost's main raises it (main.c: to 4096, as far as the hard limit allows): with DM_GUEST_FILE_CHUNK=64M the guest is 1013 files,
+// and on Linux each is held twice (guest_files_map_range's descriptor and the one dm_linux_vm_share keeps), over the 1024 a login shell's soft limit often is
+__attribute__((constructor)) static void raise_open_file_limit(void) {
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) { rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096; setrlimit(RLIMIT_NOFILE, &rl); }
+}
+#endif

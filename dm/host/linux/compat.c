@@ -762,6 +762,7 @@ static int map_file_open(uint64_t lo, uint64_t hi) {
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) return fd;
+    int err = errno;   // the exact name's (ENOENT when the entries are split or merged otherwise; EPERM without the capability)
     DIR *d = opendir("/proc/self/map_files"); if (!d) return -1;
     struct dirent *e;
     while (fd < 0 && (e = readdir(d))) {
@@ -770,35 +771,46 @@ static int map_file_open(uint64_t lo, uint64_t hi) {
         snprintf(path, sizeof path, "/proc/self/map_files/%s", e->d_name);
         fd = open(path, O_RDWR | O_CLOEXEC);
         if (fd < 0) fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) err = errno;
     }
     closedir(d);
+    if (fd < 0) errno = err;
     return fd;
 }
 // One piece [lo, hi) of the source, inside one mapping p, mapped again at `to`: from the descriptor the table holds for it (the same file at the same offset), else by mremap with
-// an old size of 0 from that piece alone (it maps the piece's own file from the piece's offset, with its mapping's protection), else through /proc/self/map_files. 0 on success
-static int remap_piece(const struct share_piece *p, uint64_t lo, uint64_t hi, uint8_t *to) {
+// an old size of 0 from that piece alone (it maps the piece's own file from the piece's offset, with its mapping's protection), else through /proc/self/map_files. 0 on success;
+// else -1, with why[] saying how each of the three failed (the last one's errno alone would hide the others: EPERM from map_files over a range the table does not know)
+static int remap_piece(const struct share_piece *p, uint64_t lo, uint64_t hi, uint8_t *to, char *why, size_t n) {
     uint64_t file_off = p->file_off + (lo - p->lo);
-    int fd = -1; uint64_t off = 0;
+    int fd = -1, found = 0, e1 = 0, e2, e3; uint64_t off = 0;
     pthread_mutex_lock(&g_vs_mu);
     for (int i = 0; i < g_nvs; i++) {
         const struct vshare *v = &g_vs[i];
         if (lo < v->lo || hi > v->hi || v->ino != p->ino || v->off + (lo - v->lo) != file_off) continue;
         if (p->dev_major | p->dev_minor) { if (major(v->dev) != p->dev_major || minor(v->dev) != p->dev_minor) continue; }
-        fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 0); off = v->off + (lo - v->lo); break;
+        found = 1; fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 0); if (fd < 0) e1 = errno;
+        off = v->off + (lo - v->lo); break;
     }
     pthread_mutex_unlock(&g_vs_mu);
     if (fd >= 0) {
         void *r = mmap(to, hi - lo, p->prot, MAP_SHARED | MAP_FIXED, fd, (off_t)off);
+        if (r != to) e1 = errno;
         close(fd);
         if (r == to) return 0;
     }
     if (mremap((void *)(uintptr_t)lo, 0, hi - lo, MREMAP_MAYMOVE | MREMAP_FIXED, to) == to) return 0;
+    e2 = errno;
     // qemu-user does not emulate mremap with an old size of 0 (ENOMEM). Opening a map_files link takes CAP_SYS_ADMIN (CAP_CHECKPOINT_RESTORE from Linux 5.9), which an Android app has not:
     // there the table or mremap must do
-    fd = map_file_open(p->lo, p->hi);
+    fd = map_file_open(p->lo, p->hi); e3 = fd < 0 ? errno : 0;
     void *r = fd < 0 ? MAP_FAILED : mmap(to, hi - lo, p->prot, MAP_SHARED | MAP_FIXED, fd, (off_t)file_off);
-    if (fd >= 0) close(fd);
-    return r == to ? 0 : -1;
+    if (fd >= 0) { if (r != to) e3 = errno; close(fd); }
+    if (r == to) return 0;
+    char t1[96];
+    if (!found) snprintf(t1, sizeof t1, "no descriptor registered for it");
+    else snprintf(t1, sizeof t1, "its registered descriptor: %s", strerror(e1));
+    snprintf(why, n, "table: %s; mremap with an old size of 0: %s; /proc/self/map_files: %s%s", t1, strerror(e2), fd < 0 ? "open: " : "mmap: ", strerror(e3));
+    return -1;
 }
 kern_return_t mach_vm_remap(task_t target_task, mach_vm_address_t *target_address, mach_vm_size_t size, mach_vm_address_t mask, int flags, task_t src_task,
                             mach_vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection, vm_prot_t *max_protection, vm_inherit_t inheritance) {
@@ -826,9 +838,10 @@ kern_return_t mach_vm_remap(task_t target_task, mach_vm_address_t *target_addres
     if (base == MAP_FAILED) return KERN_NO_SPACE;
     for (int i = 0; i < q.n; i++) {
         uint64_t lo = q.piece[i].lo > src_address ? q.piece[i].lo : src_address, hi = q.piece[i].hi < src_address + size ? q.piece[i].hi : src_address + size;
-        if (remap_piece(&q.piece[i], lo, hi, base + (lo - src_address))) {
-            RED_ONCE("linux: vm_remap of %#llx (+%#llx): its piece %#llx-%#llx could not be mapped again (errno %d)", (unsigned long long)src_address, (unsigned long long)size,
-                     (unsigned long long)lo, (unsigned long long)hi, errno);
+        char why[320];
+        if (remap_piece(&q.piece[i], lo, hi, base + (lo - src_address), why, sizeof why)) {
+            RED_ONCE("linux: vm_remap of %#llx (+%#llx): its piece %#llx-%#llx could not be mapped again (%s)", (unsigned long long)src_address, (unsigned long long)size,
+                     (unsigned long long)lo, (unsigned long long)hi, why);
             if (!fixed) munmap(base, size);   // a fixed target is left inaccessible: what was there is gone, as the mapping the caller asked for replaces it
             return KERN_NO_SPACE;
         }

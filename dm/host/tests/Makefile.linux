@@ -113,7 +113,7 @@ $(B)/t_loader_linux: t_loader_linux.c ../loader.c ../code_write.h ../dm.h ../hle
 $(B):
 	mkdir -p $@
 # tests/Makefile's rules do not name the compat layer, which cc.sh adds: a change to it removes the built tests, so build makes them again
-COMPAT = ../linux/cc.sh ../linux/compat.c ../linux/dispatch.c ../linux/blocks.c ../linux/audiotoolbox.c ../linux/dm_linux_compat.h $(shell find ../linux/include -name '*.h')
+COMPAT = ../linux/cc.sh ../linux/compat.c ../linux/dispatch.c ../linux/blocks.c ../linux/audiotoolbox.c ../linux/dm_linux_compat.h ../linux/net_compat.h $(shell find ../linux/include -name '*.h')
 $(B)/.compat: $(COMPAT) | $(B)
 	rm -f $(addprefix $(B)/,$(LINUX_TESTS) $(QEMU_ONLY_SKIPPED))
 	touch $@

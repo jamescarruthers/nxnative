@@ -98,3 +98,12 @@ make -C dm/android/probes host-check   # va_reserve and tls_slot for glibc arm64
 - **Services without a system counterpart:** TLS has no engine and LAN discovery no front end ([TLS and LAN discovery on Linux](../reference/services.md#tls-and-lan-discovery-on-linux-without-their-system-services)); there is no AAC decoder and no window.
 - **The Vulkan replay** covers part of the record stream and has run only on lavapipe (x86_64, and arm64 under qemu-user); its presentation has run only on a headless surface; the shader chain's Vulkan output has not translated real game shaders ([shaders](../reference/shaders.md#vulkan-output-of-the-translation-chain)).
 - **Branch protection** is not enabled in any build, so the stubs' BTI landing pads are unexercised ([BTI landing pads](../reference/threads.md#bti-landing-pads-on-the-hosts-gate-stubs)).
+
+## 9. The unit tests as a non-root user
+
+The CI job runs `make -C dm/host/tests -f Makefile.linux GAME=<id> run` as the runner's own user, in a checkout that user owns; it passes there as it does as root. Under qemu-user as a non-root user, two kernel facilities the Linux layer can use are missing, so these paths are exercised only as root here, or on an arm64 Linux machine:
+
+- `mach_vm_remap` of a shared mapping no owner registered. qemu-user does not emulate `mremap` with an old size of 0, and `/proc/self/map_files` needs `CAP_SYS_ADMIN` (`CAP_CHECKPOINT_RESTORE`). `t_linux_compat` prints `not runnable here: …` for those checks and runs the rest; the host's own memory is registered and needs neither ([memory](../reference/memory.md#linux-aliases-only-memory-that-comes-from-a-file)).
+- `IP_BOUND_IF`'s `SO_BINDTODEVICE` fallback. qemu-user 8.2 does not translate `IP_UNICAST_IF`, so `t_net` takes the fallback there; rebinding an accepted connection needs `CAP_NET_RAW`, and the host leaves a connection already bound to the interface as it is ([network mode on Linux](../reference/services.md#network-mode-on-linux-darwins-socket-calls-and-constants)). A phone's kernel takes `IP_UNICAST_IF`.
+
+The memory tests raise their open file limit to 4096, as `dmhost` does, since a 64 MB-chunk guest is about 2,000 descriptors on Linux.

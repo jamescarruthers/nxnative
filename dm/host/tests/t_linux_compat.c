@@ -166,25 +166,70 @@ static void test_regions(void) {
     munmap(p + pg, 3 * pg);
 }
 
-// vm_remap / mach_vm_remap: an alias of a shared mapping is the same memory, read-only stays read-only at the source; a private mapping is refused, not copied
-static void test_remap(void) {
+// vm_remap / mach_vm_remap: an alias of a shared mapping is the same memory, read-only stays read-only at the source; a private mapping is refused, not copied.
+// linux/compat.c remap_piece maps a piece again in one of three ways: from the descriptor dm_linux_vm_share registered for it (what the host's own memory uses: loader.c's
+// module images, hle_svc.c's guest block, hle_jit.c), else by mremap with an old size of 0, else through /proc/self/map_files. Both sources are checked: a registered memfd
+// (the first way) always; a shared mapping nobody registered (the second or third way) only where one of those two exists, which unregistered_alias_ways says
+
+// Whether this kernel or emulator can alias a shared mapping without a registered descriptor: mremap with an old size of 0 (every real kernel; qemu-user does not emulate it:
+// ENOMEM), or opening a /proc/self/map_files link (CAP_SYS_ADMIN, or CAP_CHECKPOINT_RESTORE from Linux 5.9: root under qemu-user, never an Android app). why: how each failed
+static int unregistered_alias_ways(char *why, size_t n) {
+    size_t pg = (size_t)getpagesize();
+    uint8_t *p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) { snprintf(why, n, "a shared page: %s", strerror(errno)); return 1; }   // 1: let the checks run and fail on what is really wrong
+    void *q = mremap(p, 0, pg, MREMAP_MAYMOVE); int e1 = errno;
+    if (q != MAP_FAILED) { munmap(q, pg); munmap(p, pg); return 1; }
+    munmap(p, pg);
+    int ok = 0, e2 = ENOENT; DIR *d = opendir("/proc/self/map_files");
+    if (!d) e2 = errno;
+    else {
+        struct dirent *e;
+        while (!ok && (e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            char path[320]; snprintf(path, sizeof path, "/proc/self/map_files/%s", e->d_name);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) { ok = 1; close(fd); } else e2 = errno;
+        }
+        closedir(d);
+    }
+    if (!ok) snprintf(why, n, "mremap with an old size of 0: %s; /proc/self/map_files: %s", strerror(e1), strerror(e2));
+    return ok;
+}
+static void remap_checks(int registered) {
+    const char *how = registered ? "a registered memfd" : "an unregistered shared mapping";
     size_t pg = (size_t)getpagesize();
     int fd = (int)syscall(SYS_memfd_create, "t_remap", 1u /* MFD_CLOEXEC */);   // the system call: bionic declares memfd_create only from API 30
     CHECK(fd >= 0 && !ftruncate(fd, (off_t)(2 * pg)), "memfd");
-    uint8_t *src = mmap(NULL, 2 * pg, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0); close(fd);
+    uint8_t *src = mmap(NULL, 2 * pg, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    CHECK(src != MAP_FAILED && (!registered || !dm_linux_vm_share(src, 2 * pg, fd, 0)), "%s: the source", how);
+    close(fd);
+    if (src == MAP_FAILED) return;
     mach_vm_address_t al = 0; vm_prot_t cur = 0, max = 0;
-    CHECK(mach_vm_remap(mach_task_self(), &al, 2 * pg, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (uintptr_t)src, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS && al
-          && al != (uintptr_t)src && cur == (VM_PROT_READ | VM_PROT_EXECUTE), "mach_vm_remap aliases a shared mapping (cur %#x)", cur);
-    CHECK(!mprotect((void *)(uintptr_t)al, 2 * pg, PROT_READ | PROT_WRITE), "the alias can be made writable");
-    ((volatile uint8_t *)(uintptr_t)al)[pg + 5] = 0x5a;
-    CHECK(src[pg + 5] == 0x5a, "a store through the alias shows at the source (same pages)");
+    int aliased = mach_vm_remap(mach_task_self(), &al, 2 * pg, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (uintptr_t)src, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS && al
+                  && al != (uintptr_t)src;
+    CHECK(aliased && cur == (VM_PROT_READ | VM_PROT_EXECUTE), "%s: mach_vm_remap aliases it (cur %#x)", how, cur);
+    if (aliased) {   // what follows uses the alias: without one it would fault, not fail
+        CHECK(!mprotect((void *)(uintptr_t)al, 2 * pg, PROT_READ | PROT_WRITE), "%s: the alias can be made writable", how);
+        ((volatile uint8_t *)(uintptr_t)al)[pg + 5] = 0x5a;
+        CHECK(src[pg + 5] == 0x5a, "%s: a store through the alias shows at the source (same pages)", how);
+        munmap((void *)(uintptr_t)al, 2 * pg);
+    }
     vm_address_t fixed = (vm_address_t)mmap(NULL, pg, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CHECK(vm_remap(mach_task_self(), &fixed, pg, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (uintptr_t)src + pg, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS
-          && ((volatile uint8_t *)fixed)[5] == 0x5a, "vm_remap with VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE puts the alias at the address asked for");
+          && ((volatile uint8_t *)fixed)[5] == (aliased ? 0x5a : 0), "%s: vm_remap with VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE puts the alias at the address asked for", how);
+    if (registered) dm_linux_vm_unshare(src, 2 * pg);
+    munmap(src, 2 * pg); munmap((void *)fixed, pg);
+}
+static void test_remap(void) {
+    remap_checks(1);
+    char why[256];
+    if (unregistered_alias_ways(why, sizeof why)) remap_checks(0);
+    else printf("not runnable here: the alias checks of an unregistered shared mapping (this kernel or emulator has neither way: %s); the registered memfd's ran\n", why);
+    size_t pg = (size_t)getpagesize(); vm_prot_t cur = 0, max = 0;
     uint8_t *priv = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); mach_vm_address_t pa = 0;
     CHECK(mach_vm_remap(mach_task_self(), &pa, pg, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (uintptr_t)priv, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_FAILURE && !pa,
           "a private mapping is refused (Linux cannot alias it)");
-    munmap(src, 2 * pg); munmap((void *)(uintptr_t)al, 2 * pg); munmap((void *)fixed, pg); munmap(priv, pg);
+    munmap(priv, pg);
 }
 
 static _Atomic int g_order[8], g_n, g_after;

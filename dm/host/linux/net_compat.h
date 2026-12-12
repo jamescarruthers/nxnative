@@ -25,11 +25,18 @@
 //     from Linux 5.7: a socket's scope changes (bind, connect, a disconnect) would fail with EPERM in an Android app.
 //   - IP_PKTINFO on each sendmsg: already used for UDP output (net_udp_output, ldn_send_udp); it cannot pin TCP.
 // So IP_UNICAST_IF first. A kernel or emulator without it (ENOPROTOOPT: qemu-user 8.2 does not translate the option) gets SO_BINDTODEVICE, which needs CAP_NET_RAW to change
-// or clear a binding: with it the socket has Darwin's full IP_BOUND_IF semantics.
+// or clear a binding: with it the socket has Darwin's full IP_BOUND_IF semantics. A socket already bound to that interface is left as it is: a connection accept() returns
+// inherits its listener's binding, and binding it again, even to the same interface, is EPERM without CAP_NET_RAW (the listener's binding is read back with
+// SO_BINDTOIFINDEX, which qemu-user passes through; its SO_BINDTODEVICE read is EINVAL)
+#ifndef SO_BINDTOIFINDEX
+#define SO_BINDTOIFINDEX 62
+#endif
 static inline int dm_net_bind_interface(int fd, unsigned index) {
     uint32_t value = htonl(index);
     if (!setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &value, sizeof value)) return 0;
     if (errno != ENOPROTOOPT) return -1;
+    int bound = -1; socklen_t bl = sizeof bound;
+    if (!getsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &bound, &bl) && bl == sizeof bound && bound == (int)index) return 0;
     char name[IF_NAMESIZE] = {0};
     if (index && !if_indextoname(index, name)) return -1;
     return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, index ? (socklen_t)strlen(name) + 1 : 0);
