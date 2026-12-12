@@ -7,11 +7,11 @@ name: linux-port
 on:
   pull_request:
     paths: ['dm/host/**', 'dm/gfx/**', 'dm/tools/**', 'dm/android/**', 'dm/services/**', 'dm/sanitizers/**', 'dm/third_party/**', dm/games/game.py,
-            'dm/games/010015100B514000/**', 'docs/**', .github/workflows/linux-port.yml]
+            'dm/games/010015100B514000/**', 'docs/**', 'scripts/**', .github/workflows/linux-port.yml]
   push:
     branches: [main]
     paths: ['dm/host/**', 'dm/gfx/**', 'dm/tools/**', 'dm/android/**', 'dm/services/**', 'dm/sanitizers/**', 'dm/third_party/**', dm/games/game.py,
-            'dm/games/010015100B514000/**', 'docs/**', .github/workflows/linux-port.yml]
+            'dm/games/010015100B514000/**', 'docs/**', 'scripts/**', .github/workflows/linux-port.yml]
   workflow_dispatch:
 
 permissions:
@@ -98,5 +98,41 @@ jobs:
         if: failure()
         with:
           name: logs-linux-port
+          path: logs
+          retention-days: 7
+
+  # The APK itself: the Android host (NDK r27c exactly: scripts/build_ipa_from_nsp.py's tool check takes no other release), the app's native library, Gradle and lint, then
+  # test_nsp_android.py, whose real-APK test runs only where r27c is installed (the portable tool tests of tests.yml skip it on a runner with another NDK). Gradle downloads the
+  # Android Gradle plugin from Maven Central on a cold cache. Nothing is installed or run on a device.
+  android-apk:
+    name: Android APK (host for Android, app, Gradle lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_PACKAGE: 27.2.12479018   # r27c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install the NDK r27c and the SDK platform the app is built against
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_PACKAGE" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_PACKAGE" >> "$GITHUB_ENV"
+          gradle --version | sed -n '1,4p'; java -version 2>&1 | head -1
+      - name: Install the Python packages the tools import
+        run: python -m pip install lz4 "capstone>=5,<6" fonttools
+      - name: Build the APK and run Android lint
+        run: |
+          mkdir -p logs
+          scripts/build_apk.sh --game "$GAME" --lint 2>&1 | tee logs/build-apk.log
+      - name: Packing tests with the real APK build
+        run: python dm/tools/run_tool_tests.py --logs logs/python --gha dm/tools/tests/test_nsp_android.py dm/tools/tests/test_apk_notices.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-android-apk
           path: logs
           retention-days: 7

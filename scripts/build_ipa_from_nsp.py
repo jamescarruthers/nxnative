@@ -4079,6 +4079,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
 # which would run Apple-rewritten modules (the heap and address region checks). Refused (android_refuse): what the Android path cannot build yet (Vulkan and GL games, captures in the Mac host).
 ANDROID_REWRITE = '_linux'   # patched_<version>_linux, nro_<version>_linux: the Linux rewrite beside the Apple one, so neither replaces the other
 ANDROID_NDK = '/opt/ndk/android-ndk-r27c'   # scripts/build_apk.sh's defaults (ANDROID_NDK_HOME, ANDROID_HOME override them)
+ANDROID_NDK_REVISION, ANDROID_NDK_PACKAGE = '27.2', '27.2.12479018'   # r27c's Pkg.Revision (source.properties) and its sdkmanager package
 ANDROID_SDK = '/opt/android-sdk'
 FONT_LETTERS = '/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf'   # make_shared_fonts.py's letters of the button icons (make_ext_font.py)
 VK_CHAIN_H = 'dm/gfx/nvn/dmsh_vk_chain.h'   # the Vulkan output version the Android host is compiled with (dmsh_spv.py --header)
@@ -4109,6 +4110,12 @@ def android_tools(env):
     missing, path = [], env.get('PATH')
     ndk = Path(env.get('ANDROID_NDK_HOME') or ANDROID_NDK)
     if not (ndk / 'toolchains/llvm/prebuilt').is_dir(): missing.append(f'the Android NDK r27c (none at {ndk}: set ANDROID_NDK_HOME)')
+    else:   # r27c exactly: the host is built and its packed notices are checked against that release (another NDK at ANDROID_NDK_HOME, as CI runners have, is not it)
+        try: rev = re.search(r'^Pkg\.Revision\s*=\s*(\S+)', (ndk / 'source.properties').read_text(errors='replace'), re.M)
+        except OSError: rev = None
+        if not rev or not rev.group(1).startswith(ANDROID_NDK_REVISION + '.'):
+            missing.append(f'the Android NDK r27c ({ndk} is {"release " + rev.group(1) if rev else "an NDK without source.properties"}, not {ANDROID_NDK_REVISION}.x: '
+                           f'sdkmanager "ndk;{ANDROID_NDK_PACKAGE}", then set ANDROID_NDK_HOME to it)')
     sdk = Path(env.get('ANDROID_HOME') or env.get('ANDROID_SDK_ROOT') or ANDROID_SDK)
     if not (sdk / 'platforms/android-35/android.jar').is_file():
         missing.append(f'the Android SDK with platform 35 (none under {sdk}: set ANDROID_HOME; sdkmanager "platforms;android-35" "build-tools;35.0.0")')

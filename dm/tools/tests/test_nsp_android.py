@@ -223,6 +223,7 @@ class Prereqs(unittest.TestCase):
         ndk, sdk = self.t / 'ndk', self.t / 'sdk'
         (ndk / 'toolchains/llvm/prebuilt').mkdir(parents=True); (sdk / 'platforms/android-35').mkdir(parents=True); (sdk / 'build-tools/35.0.0').mkdir(parents=True)
         (sdk / 'platforms/android-35/android.jar').write_bytes(b'')
+        (ndk / 'source.properties').write_text(f'Pkg.Desc = Android NDK\nPkg.Revision = {nsp.ANDROID_NDK_PACKAGE}\n')
         for n in ('java', 'gradle'): self.tool(n, 'exit 0\n')
         validator = self.tool('validator', 'exit 0\n')
         x = self.tool('translator', f'echo {dmsh_chain.xlate_source_sha()}\n')
@@ -234,6 +235,10 @@ class Prereqs(unittest.TestCase):
         self.assertEqual(nsp.android_prereqs(REPO, env), x)
         self.tool('translator', 'echo 0000000000000000\n')   # a translator of other sources is refused, as dmsh_spv.py refuses it
         with self.assertRaisesRegex(nsp.BuildError, 'built from this repository'): nsp.android_prereqs(REPO, env)
+        (ndk / 'source.properties').write_text('Pkg.Desc = Android NDK\nPkg.Revision = 28.1.13356709\n')   # another NDK release at ANDROID_NDK_HOME (a CI runner's) is not r27c
+        self.assertTrue(any('is release 28.1.13356709, not 27.2.x' in m for m in nsp.android_tools(env)), nsp.android_tools(env))
+        (ndk / 'source.properties').unlink()
+        self.assertTrue(any('an NDK without source.properties' in m for m in nsp.android_tools(env)))
 
 
 class GameFolder(unittest.TestCase):
@@ -448,12 +453,15 @@ class Main(unittest.TestCase):
 
 @unittest.skipIf(sdk_ready(), f'the Android tools scripts/build_apk.sh needs are not installed: {"; ".join(sdk_ready())}')
 class Apk(unittest.TestCase):
-    """android_apk with the real scripts/build_apk.sh (the Android host, the app's native library, Gradle): only where the Android SDK, NDK, a JDK and Gradle are installed"""
+    """android_apk with the real scripts/build_apk.sh (the Android host, the app's native library, Gradle): only where the Android SDK, the NDK r27c, a JDK and Gradle are
+    installed (the android-apk job of .github/workflows/linux-port.yml installs r27c for it). A cold Gradle cache downloads the Android Gradle plugin from Maven Central"""
     def test_apk(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            with mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'PROG', mock.Mock()):
-                apk = nsp.android_apk(REPO, nsp.gamemod.load(GAME), t, nsp.tool_env(), t / 'logs', t / 'out/x.apk')
+            said = []   # a failed step says the last lines of its log there: shown with the failure, since the log itself goes with the temporary folder
+            with mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'PROG', mock.Mock(say=said.append)):
+                try: apk = nsp.android_apk(REPO, nsp.gamemod.load(GAME), t, nsp.tool_env(), t / 'logs', t / 'out/x.apk')
+                except nsp.BuildError as e: self.fail(f'{e}\n' + '\n'.join(map(str, said)))
             with zipfile.ZipFile(apk) as z: names = set(z.namelist())
             self.assertTrue({'lib/arm64-v8a/libdmhost.so', 'lib/arm64-v8a/libdmapp.so', 'assets/THIRD_PARTY_NOTICES.txt'} <= names, names)
 
