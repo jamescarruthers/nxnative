@@ -92,6 +92,7 @@ In the order a boot would meet them; none has been seen with a game, they are re
 - The arm64 big-stack stubs (`VKPB`): compiled and linked into `dmhost` for Linux and Android, not run with a guest; the x86_64 test build calls the implementations directly (`VKP_DIRECT_ENTRY`). The arm64 test binary (`ARCH=aarch64 … all-bin`) builds; it has not been run under qemu (`check-qemu`), which needs the arm64 Vulkan root `arm64_vk_sysroot.sh` makes.
 - The console's feature set: `k_feats`'s `console` column is assumed (every core feature of NVIDIA's Maxwell drivers but the sparse ones); no console report has been read.
 - Presenting to an Android window: the replay's swapchain code is the one its Android front end uses, driven here on a headless surface only.
+- Packing: `scripts/build_ipa_from_nsp.py --platform android` packs a Vulkan game with no shader stage and no `shaders/` folder ([Android output](../../../docs/development.md#android-output)); checked only with synthetic modules for a Vulkan game's profile (`dm/tools/tests/test_nsp_android.py`, `VulkanGame`), never with a game's files.
 
 ## Coverage
 

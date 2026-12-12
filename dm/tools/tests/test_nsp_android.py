@@ -1,7 +1,8 @@
 """NSP script Android build (scripts/build_ipa_from_nsp.py --platform android; dm/android/app/README.md, "Game files"): the options of the Apple builds it refuses or skips with a line, the stop
 before the input is read on a machine without the Android tools (each one named), the output folder, the refusals of what the Android path cannot build yet, the game folder's layout against
 what the app (GameFiles.java) and the host's Vulkan replay (vkr_shader.c) read, the Vulkan shader stage's reuse key, and a whole run from a synthetic dump folder: two synthetic code modules
-rewritten for Linux by the real rewriter (the TARGET row of fixups.tsv), a synthetic shader package, the shader translator and scripts/build_apk.sh stood in for, and the game folder checked.
+rewritten for Linux by the real rewriter (the TARGET row of fixups.tsv), a synthetic shader package, the shader translator and scripts/build_apk.sh stood in for, and the game folder checked;
+the same for a Vulkan game's profile (Hades), whose game folder has no shader library (the host's pass-through, dm/gfx/vkp, hands the game's SPIR-V to the driver).
 The real APK step runs only where the Android SDK, NDK, a JDK and Gradle are installed (skipped otherwise, with the reason); the real translator's run is test_nsp_android_shaders.py.
 No game files, keys, Xcode or phone needed (temporary files only in a temporary folder; the repository is not written)."""
 import hashlib
@@ -38,6 +39,7 @@ except ImportError:
 
 GAME = '010015100B514000'   # a profile in dm/games (modules main sdk); the synthetic modules are not its builds, so the run derives a profile from them
 APP_ID = f'nxnative.android.t{GAME.lower()}'
+VK_GAME = '0100535012974000'   # Hades, a Vulkan game's profile (modules main sdk); its synthetic modules are not its builds either
 SDK_BID = '00112233445566778899aabbccddeeff'
 JAVA = (REPO / 'dm/android/app/src/main/java/nxnative/android/GameFiles.java').read_text()
 VKR_SHADER = (REPO / 'dm/gfx/vkr/vkr_shader.c').read_text()
@@ -107,12 +109,12 @@ def npdm(tid):
     return bytes(d)
 
 
-def make_dump(root):
+def make_dump(root, tid=GAME):
     base = root / 'base'
     (base / 'exefs').mkdir(parents=True); (base / 'romfs/System/Resource').mkdir(parents=True)
     (base / 'exefs/main').write_bytes(make_mod0_nso(WORDS, b'\x11\x22\x33\x44', BID))
     (base / 'exefs/sdk').write_bytes(make_mod0_nso(WORDS, b'\x55\x66\x77\x88', SDK_BID))
-    (base / 'exefs/main.npdm').write_bytes(npdm(int(GAME, 16)))
+    (base / 'exefs/main.npdm').write_bytes(npdm(int(tid, 16)))
     (base / 'romfs/System/Resource/synthetic.txt').write_text('synthetic, no game data\n')
     return root
 
@@ -171,9 +173,8 @@ class Options(unittest.TestCase):
 
     def test_refusals(self):   # what the Android path cannot build yet stops with a reason, never later in a tool
         src = {'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
-        for gfx in ('vulkan', 'gl'):
-            with self.subTest(gfx=gfx), self.assertRaisesRegex(nsp.BuildError, 'not on the Android path yet'):
-                nsp.android_graphics(gfx, src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False)
+        with self.assertRaisesRegex(nsp.BuildError, 'not on the Android path yet: an OpenGL game'):
+            nsp.android_graphics('gl', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False)
         for k in ('glslc', 'nvn_gl', 'uedec'):
             flags = {**dict(glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False), k: True}
             with self.subTest(step=k), self.assertRaisesRegex(nsp.BuildError, 'Mac host'): nsp.android_graphics('nvn', src, **flags)
@@ -181,6 +182,20 @@ class Options(unittest.TestCase):
             nsp.android_graphics('nvn', dict(src, oodle_packs=(True, '')), glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False)
         nsp.android_graphics('nvn', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False)
         nsp.android_graphics('none', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False)
+        # an NVN game on a machine without the translator (android_prereqs went on, for a Vulkan game's sake): stopped here, before the rewrite; a shaderless one needs none
+        with self.assertRaisesRegex(nsp.BuildError, 'NVN game needs a shader translator'):
+            nsp.android_graphics('nvn', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False, shader_need='a shader translator that runs here')
+        nsp.android_graphics('none', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False, shader_need='a shader translator that runs here')
+
+    def test_vulkan_game_goes_ahead(self):   # the pass-through (dm/gfx/vkp) takes the game's SPIR-V: no translator, and no capture of what it generates at run time (said)
+        src = {'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
+        nsp.android_graphics('vulkan', src, glslc=False, vkcap=False, glcap=False, nvn_gl=False, uedec=False, shader_need='a shader translator that runs here')
+        self.assertEqual(self.said, [])
+        nsp.android_graphics('vulkan', src, glslc=False, vkcap=True, glcap=False, nvn_gl=False, uedec=False)
+        self.assertTrue(any(s.startswith('skipped for Android: the capture of the SPIR-V the game generates at run time') for s in self.said), self.said)
+        mk = (REPO / 'dm/host/Makefile.linux').read_text()
+        self.assertIn('GFX_C += $(sort $(wildcard ../gfx/vkp/*.c))', mk)   # linked into every host with the replay (GFX=vk, build_apk.sh's default), whatever the profile
+        self.assertIn('gfx=vk', (REPO / 'scripts/build_apk.sh').read_text())
         g = nsp.gamemod.load(GAME)
         with tempfile.TemporaryDirectory() as t:
             d = Path(t); nsp.android_nro_check(d, g)   # no missing.tsv: nothing to capture
@@ -232,9 +247,15 @@ class Prereqs(unittest.TestCase):
         if missing and all(m.endswith(' on PATH') and not m.startswith(('java', 'gradle')) for m in missing):
             self.skipTest(f'this machine lacks a system tool the APK build needs: {missing}')
         self.assertEqual(missing, [])
-        self.assertEqual(nsp.android_prereqs(REPO, env), x)
-        self.tool('translator', 'echo 0000000000000000\n')   # a translator of other sources is refused, as dmsh_spv.py refuses it
-        with self.assertRaisesRegex(nsp.BuildError, 'built from this repository'): nsp.android_prereqs(REPO, env)
+        self.assertEqual(nsp.android_prereqs(REPO, env), (x, None))
+        self.tool('translator', 'echo 0000000000000000\n')   # a translator of other sources is refused, as dmsh_spv.py refuses it: only an NVN game needs it, so the build goes on, said
+        said = []
+        with mock.patch.object(nsp, 'say', said.append): xl, need = nsp.android_prereqs(REPO, env)
+        self.assertEqual(xl, x); self.assertIn('built from this repository', need)
+        self.assertTrue(any('NVN game needs' in s and 'Vulkan game needs neither' in s for s in said), said)
+        env['PATH'] = str(self.t / 'nothing')   # with another tool missing too, all of them are named at once, the translator among them
+        with self.assertRaisesRegex(nsp.BuildError, 'java.*built from this repository'): nsp.android_prereqs(REPO, env)
+        env['PATH'] = os.pathsep.join([str(self.bin), '/usr/bin', '/bin'])
         (ndk / 'source.properties').write_text('Pkg.Desc = Android NDK\nPkg.Revision = 28.1.13356709\n')   # another NDK release at ANDROID_NDK_HOME (a CI runner's) is not r27c
         self.assertTrue(any('is release 28.1.13356709, not 27.2.x' in m for m in nsp.android_tools(env)), nsp.android_tools(env))
         (ndk / 'source.properties').unlink()
@@ -371,17 +392,20 @@ def sdk_ready():   # what scripts/build_apk.sh needs, found as it finds them
     return nsp.android_tools(nsp.tool_env())
 
 
-@unittest.skipIf(capstone is None, 'capstone is not installed')
-class Main(unittest.TestCase):
-    """A whole --platform android run from a synthetic dump folder: the real extraction, profile derivation and Linux rewrite; the shader split, dmsh_spv.py and scripts/build_apk.sh stood in for"""
+class Run(unittest.TestCase):
+    """What a whole run from a synthetic dump folder of the profile GAME_ID stands on (no tests of its own): the real extraction, profile derivation and Linux rewrite; the shader split,
+    dmsh_spv.py and scripts/build_apk.sh stood in for"""
+    GAME_ID = GAME
+    SHADER_NEED = None   # what android_prereqs found missing for an NVN game's shaders
+
     def setUp(self):
         td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup); self.t = Path(td.name).resolve()
-        self.dump = make_dump(self.t / 'dump')
+        self.dump = make_dump(self.t / 'dump', self.GAME_ID)
         self.said, self.ran = [], []
         for cm in (mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''),
                    mock.patch.object(nsp, 'say', self.said.append), mock.patch.object(nsp, 'PROG', mock.Mock(say=self.said.append)),
                    mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')),
-                   mock.patch.object(nsp, 'android_prereqs', return_value=Path('/translator')),
+                   mock.patch.object(nsp, 'android_prereqs', lambda *a: (Path('/translator'), self.SHADER_NEED)),
                    mock.patch.object(nsp, 'chain_header', lambda *a: None), mock.patch.object(nsp, 'vk_chain_header', lambda *a: None),   # the repository's headers are not written by a test
                    mock.patch.object(nsp, 'free_gb', return_value=1000.0), mock.patch.object(nsp, 'split_shaders', self.split),
                    mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('the Apple prerequisites')),
@@ -389,7 +413,6 @@ class Main(unittest.TestCase):
                    mock.patch.object(nsp, 'check_metal', side_effect=AssertionError('the Metal compiler check')),
                    mock.patch.object(nsp, 'run', self.fake_run), mock.patch.dict(os.environ, {'DM_GAMES_DIR': '', 'DM_GAMES_FIRST': ''})):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
-        self.real_run = Main.real_run
 
     real_run = nsp.run
 
@@ -407,12 +430,21 @@ class Main(unittest.TestCase):
             (lib / 'inputs.tsv').write_text(f'game\t{GAME}\n'); (lib / nsp.VK_BUILD).write_text(json.dumps({k: 'ok' for k in self.keys.values()}))
             return 0
         if tool == 'build_apk.sh':
-            self.assertEqual(c[2:4], ['--game', GAME])
-            self.assertIn(str(self.dump / f'{GAME}_build/profile'), (env or {}).get('DM_GAMES_DIR', ''))   # the derived profile, found as the host build and game.py find it
+            self.assertEqual(c[2:4], ['--game', self.GAME_ID])
+            self.assertIn(str(self.dump / f'{self.GAME_ID}_build/profile'), (env or {}).get('DM_GAMES_DIR', ''))   # the derived profile, found as the host build and game.py find it
             out = Path(c[c.index('--out') + 1]); out.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(out / f'{GAME}.apk', 'w') as z: z.writestr('lib/arm64-v8a/libdmhost.so', b'host')
+            with zipfile.ZipFile(out / f'{self.GAME_ID}.apk', 'w') as z: z.writestr('lib/arm64-v8a/libdmhost.so', b'host')
             return 0
-        return Main.real_run(cmd, log, env=env, cwd=cwd, on_line=on_line, ok=ok, fatal=fatal)
+        return Run.real_run(cmd, log, env=env, cwd=cwd, on_line=on_line, ok=ok, fatal=fatal)
+
+    def as_graphics(self, api, why, **more):   # build_sources as it finds the synthetic files, with the graphics API (and what else) a game of that kind has
+        real = nsp.build_sources
+        return mock.patch.object(nsp, 'build_sources', lambda *a, **k: dict(real(*a, **k), graphics=(api, why), **more))
+
+
+@unittest.skipIf(capstone is None, 'capstone is not installed')
+class Main(Run):
+    """A whole --platform android run of an NVN game's profile"""
 
     def test_whole_run(self):
         nsp.main(args(self.dump, '--platform', 'android', '--language', 'ja', '--no-motion'))
@@ -443,12 +475,56 @@ class Main(unittest.TestCase):
         self.assertEqual([Path(c[1]).name for c in self.ran[n:]], ['build_apk.sh'])   # the host build and Gradle are incremental on their own
         self.assertTrue(any('reused (inputs unchanged)' in s for s in self.said) or True)
 
-    def test_vulkan_game_is_refused_before_the_rewrite(self):
-        real = nsp.build_sources
-        with mock.patch.object(nsp, 'build_sources', lambda *a, **k: dict(real(*a, **k), graphics=('vulkan', 'main imports Vulkan'))), \
-             mock.patch.object(nsp, 'rewrite', side_effect=AssertionError('rewrote')):
-            with self.assertRaisesRegex(nsp.BuildError, 'not on the Android path yet: a Vulkan game'):
+    def test_gl_game_is_refused_before_the_rewrite(self):
+        with self.as_graphics('gl', 'main imports OpenGL through EGL'), mock.patch.object(nsp, 'rewrite', side_effect=AssertionError('rewrote')):
+            with self.assertRaisesRegex(nsp.BuildError, 'not on the Android path yet: an OpenGL game'):
                 nsp.main(args(self.dump, '--platform', 'android'))
+
+    def test_nvn_game_without_the_translator_stops_before_the_rewrite(self):   # android_prereqs went on without it (a Vulkan game needs none)
+        with mock.patch.object(self, 'SHADER_NEED', 'a shader translator that runs here (synthetic)'), mock.patch.object(nsp, 'rewrite', side_effect=AssertionError('rewrote')):
+            with self.assertRaisesRegex(nsp.BuildError, 'the Android build of an NVN game needs a shader translator'):
+                nsp.main(args(self.dump, '--platform', 'android'))
+
+
+@unittest.skipIf(capstone is None, 'capstone is not installed')
+class VulkanGame(Run):
+    """A whole --platform android run of a Vulkan game's profile (Hades) from synthetic modules: the Linux rewrite and the APK as for an NVN game; no shader stage (neither the chain's
+    Vulkan output nor vk_shaders.py's Metal library, nor a capture of the SPIR-V the game generates), since the host's pass-through (dm/gfx/vkp) hands the game's SPIR-V to the driver;
+    a game folder without shaders/ (GameFiles.java then sets no DM_MSL_DIR). No translator is needed (SHADER_NEED: android_prereqs found none)"""
+    GAME_ID = VK_GAME
+    SHADER_NEED = 'a shader translator that runs here (synthetic)'
+
+    def setUp(self):
+        super().setUp()
+        for cm in (mock.patch.object(nsp, 'build_vk_shaders', side_effect=AssertionError('the Metal translation of the SPIR-V')),
+                   mock.patch.object(nsp, 'capture_shaders', side_effect=AssertionError('a capture in the Mac host')),
+                   mock.patch.object(nsp, 'android_shaders', side_effect=AssertionError('the chain\'s Vulkan output')),
+                   mock.patch.object(nsp, 'split_shaders', side_effect=AssertionError('the NVN shader split')),
+                   self.as_graphics('vulkan', 'main imports 100 Vulkan functions (synthetic)', vk_capture=(True, 'SPIR-V generated at run time (synthetic)'))):
+            cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
+
+    def test_whole_run(self):
+        g = nsp.gamemod.load(VK_GAME)
+        nsp.main(args(self.dump, '--platform', 'android', '--language', 'en-US'))
+        work, out = self.dump / f'{VK_GAME}_build', self.dump / f'{Path(g.get("ipa")).stem}-android'
+        game = out / 'game'
+        for m in ('main', 'sdk'):
+            self.assertIn('# TARGET\tlinux\n', (game / f'dm/{m}.fixups.tsv').read_text())
+            self.assertEqual((game / f'dm/{m}.patched.bin').read_bytes(), (work / f'patched_v0_linux/{m}.patched.bin').read_bytes())
+        self.assertTrue((out / f'{Path(g.get("ipa")).stem}.apk').is_file())
+        self.assertFalse((game / 'shaders').exists())   # no shader library: no DM_MSL_DIR (GameFiles.java sets it only for an existing folder)
+        self.assertIn('if (new File(g, "shaders").isDirectory()) e.put("DM_MSL_DIR"', JAVA)
+        self.assertFalse((work / 'shader/vk').exists())
+        self.assertTrue(nsp.rfs.is_image(game / 'romfs.img'))
+        self.assertIn('DM_LANG=en-US', (game / 'env.txt').read_text())
+        tools = [Path(c[1]).name for c in self.ran if len(c) > 1]
+        for none in ('dmsh_spv.py', 'vk_shaders.py', 'build_ipa.sh'): self.assertNotIn(none, tools)
+        text = '\n'.join(self.said)
+        for skipped in ('the Vulkan shader library (vk_shaders.py)', 'the capture of the SPIR-V the game generates at run time', 'the frame-rate counter'):
+            self.assertIn(f'skipped for Android: {skipped}', text)
+        self.assertIn('[RED] Vulkan game: the pass-through (dm/gfx/vkp) has run no game yet', text)
+        self.assertNotIn('pipeline archive', text)   # an NVN game's (Metal pipelines)
+        self.assertIn(f'adb push {game} /sdcard/Android/data/nxnative.android.t{VK_GAME.lower()}/files/', text)
 
 
 @unittest.skipIf(sdk_ready(), f'the Android tools scripts/build_apk.sh needs are not installed: {"; ".join(sdk_ready())}')

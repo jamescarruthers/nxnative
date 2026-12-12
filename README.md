@@ -169,9 +169,9 @@ You can also pass a complete update folder directly, for example `~/Games/Donkey
 
 ### Android (experimental)
 
-An Android app exists, but **no phone has run it yet**: expect it not to start a game. It is meant for arm64 phones with Android 13 or later and Vulkan 1.3; the first target is a Snapdragon 8 Gen 2. Only NVN games can be packed for it; the script refuses Vulkan and OpenGL games and a few others, with the reason.
+An Android app exists, but **no phone has run it yet**: expect it not to start a game. It is meant for arm64 phones with Android 13 or later and Vulkan 1.3; the first target is a Snapdragon 8 Gen 2. NVN and Vulkan games can be packed for it (a Vulkan game's own shaders go to the phone's driver as they are; that path has run no game yet); the script refuses OpenGL games and a few others, with the reason.
 
-Build it with `--platform android`. You also need the Android SDK and NDK r27c, a JDK, Gradle, `spirv-val` and a shader translator built for your machine; the script names whatever is missing before it starts ([Android output](docs/development.md#android-output)):
+Build it with `--platform android`. You also need the Android SDK and NDK r27c, a JDK, Gradle and, for an NVN game, `spirv-val` and a shader translator built for your machine; the script names whatever is missing before it starts ([Android output](docs/development.md#android-output)):
 
 ```
 python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --platform android

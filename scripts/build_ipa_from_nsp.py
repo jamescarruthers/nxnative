@@ -12,10 +12,12 @@
 # PLATFORM = 'mac-app' / --platform mac-app: everything 'mac' builds, then a self-contained, double-clickable Mac app of the game (dm/mac/pack_app.py) in the NSP folder, <game name>.app (OUT_IPA / -o
 #   names another path): the launcher dm/mac/launcher.c, the Mac host, the RomFS (APFS clones on the build's volume), the Mac shader libraries, the DLC and the rewritten modules inside it; the save
 #   in ~/Library/Application Support/nxnative/<title ID>/, the log in ~/Library/Logs/nxnative/<title ID>.log. Signed ad-hoc, or with MAC_SIGN / --mac-sign; no hardened runtime, no notarization.
-# PLATFORM = 'android' / --platform android (experimental; no phone has run it): the same steps up to the shader split, then the code modules rewritten for Linux (DM_TARGET=linux), the shaders as the chain's
-#   Vulkan output (dmsh_spv.py), the APK (scripts/build_apk.sh: the Android host, the app) and the game folder the app reads (dm/android/app/README.md, "Game files"), both in <stem>-android/ in the
-#   NSP folder (-o / OUT_IPA names another folder), and the adb commands that copy them to a phone. Needs the Android NDK and SDK, a JDK, Gradle and a shader translator for this machine (XLATE);
-#   what has no Android counterpart yet (the pipeline archive, prewarm lists, Metal, the frame-rate counter, the app icon, steps that boot the game in the Mac host) is skipped with a line saying so (android_*).
+# PLATFORM = 'android' / --platform android (experimental; no phone has run it): the same steps up to the shader split, then the code modules rewritten for Linux (DM_TARGET=linux), an NVN game's
+#   shaders as the chain's Vulkan output (dmsh_spv.py; a Vulkan game needs none: the host's pass-through, dm/gfx/vkp, hands its SPIR-V to the phone's driver), the APK (scripts/build_apk.sh: the
+#   Android host, the app) and the game folder the app reads (dm/android/app/README.md, "Game files"), both in <stem>-android/ in the NSP folder (-o / OUT_IPA names another folder), and the adb
+#   commands that copy them to a phone. Needs the Android NDK and SDK, a JDK, Gradle and, for an NVN game, a shader translator for this machine (XLATE) and spirv-val; what has no Android counterpart
+#   yet (the pipeline archive, prewarm lists, Metal, the frame-rate counter, the app icon, steps that boot the game in the Mac host) is skipped with a line saying so (android_*). OpenGL games, Unreal
+#   decoders and games of several programs are refused.
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
@@ -86,7 +88,8 @@ SHADER_FILES = False                    # True = an NVN game's shader library go
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
 PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
-                                        #   'android' (experimental) = an APK and the game folder for an Android phone (needs the Android NDK and SDK, a JDK, Gradle; XLATE on a machine other than a Mac)
+                                        #   'android' (experimental) = an APK and the game folder for an Android phone, NVN and Vulkan games (needs the Android NDK and SDK, a JDK, Gradle; for an NVN
+                                        #   game XLATE on a machine other than a Mac)
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
 XCODE_WORKSPACE = ''                    # shared .xcworkspace (empty = NxNative.xcworkspace beside the game's NSP folder)
@@ -4074,9 +4077,11 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
 
 # ---- Android (PLATFORM 'android', experimental: dm/android/app/README.md, docs/agents/07-android.md) ----
 # The stages that do not depend on the target (input scan, profile, extraction, DLC, shader split) are the iOS build's. Switched: the rewrite (DM_TARGET=linux, into patched_<version>_linux),
-# the shaders (the chain's Vulkan output, dmsh_spv.py, into shader/vk/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/), the host and the app (scripts/build_apk.sh) and the pack (the game folder the app reads).
+# an NVN game's shaders (the chain's Vulkan output, dmsh_spv.py, into shader/vk/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/), the host and the app (scripts/build_apk.sh) and the pack (the game folder the app reads).
+# A Vulkan game has no shader stage: the host's pass-through (dm/gfx/vkp, linked into every Android host) hands the game's own SPIR-V to the phone's driver, so neither vk_shaders.py's Metal library
+# nor the capture of SPIR-V the game generates at run time is made (each said with a line); what the pass-through lacks logs [RED] at run time (dm/gfx/vkp/VKPASS.md).
 # Skipped with a line (android_skip): what is Metal's or the iPhone app's (the pipeline archive, prewarm lists, the frame-rate counter, the icon) and the steps that boot the game in the Mac host,
-# which would run Apple-rewritten modules (the heap and address region checks). Refused (android_refuse): what the Android path cannot build yet (Vulkan and GL games, captures in the Mac host).
+# which would run Apple-rewritten modules (the heap and address region checks). Refused (android_refuse): what the Android path cannot build yet (OpenGL games, captures in the Mac host).
 ANDROID_REWRITE = '_linux'   # patched_<version>_linux, nro_<version>_linux: the Linux rewrite beside the Apple one, so neither replaces the other
 ANDROID_NDK = '/opt/ndk/android-ndk-r27c'   # scripts/build_apk.sh's defaults (ANDROID_NDK_HOME, ANDROID_HOME override them)
 ANDROID_NDK_REVISION, ANDROID_NDK_PACKAGE = '27.2', '27.2.12479018'   # r27c's Pkg.Revision (source.properties) and its sdkmanager package
@@ -4140,16 +4145,19 @@ def android_translator(repo, env):
 
 
 def android_prereqs(repo, env):
-    """Everything the Android build needs, checked before the input is read, so a machine without them stops at once with all of them named. Returns the translator"""
+    """Everything the Android build needs, checked before the input is read, so a machine without them stops at once with all of them named. Returns (the translator, what an NVN game's shaders
+    still need or None): the translator and spirv-val serve only the Vulkan output of NVN shaders (android_shaders), which a Vulkan game has none of, and which a game is is known only once its files
+    are read. So with everything else there and only those missing, the build goes on (said) and android_graphics stops an NVN game before its rewrite"""
     missing = [m for m in ('lz4.block', 'capstone', 'fontTools', 'zbic') if not _importable(m)] + ([] if _importable('compression.zstd') or _importable('backports.zstd') else ['backports.zstd'])
     need = [f'the Python modules {", ".join(missing)} (pip install lz4 "capstone>=5,<6" fonttools zbic backports.zstd; backports.zstd only before Python 3.14)'] if missing else []
     need += android_tools(env)
-    if not (env.get('SPIRV_VAL') or shutil.which('spirv-val', path=env.get('PATH'))): need.append('spirv-val (SPIRV-Tools) on PATH, or SPIRV_VAL=<path>')
+    shaders = [] if env.get('SPIRV_VAL') or shutil.which('spirv-val', path=env.get('PATH')) else ['spirv-val (SPIRV-Tools) on PATH, or SPIRV_VAL=<path>']
     xlate, why = android_translator(repo, env)
-    if why: need.append(why)
-    if need: raise BuildError('the Android build needs ' + '; '.join(need))
+    if why: shaders.append(why)
+    if need: raise BuildError('the Android build needs ' + '; '.join(need + shaders))
     if 'capstone' not in missing: check_capstone()
-    return xlate
+    if shaders: say(f'the Android build of an NVN game needs {"; ".join(shaders)}: going on, as a Vulkan game needs neither (an NVN game stops before its rewrite)')
+    return xlate, '; '.join(shaders) or None
 
 
 def android_out(out_file, out_home, ipa, shadowed):
@@ -4167,10 +4175,14 @@ def android_identity(g, name, asked_name, asked_bundle):
     return g.get('name') or name, f'nxnative.android.t{g.id.lower()}'
 
 
-def android_graphics(gfx, src, *, glslc, vkcap, glcap, nvn_gl, uedec):
-    """What the Android path cannot build yet: the Vulkan replay runs NVN games, and every capture or decoder below boots the game in the Mac host, which runs Apple-rewritten modules"""
-    if gfx in ('vulkan', 'gl'): android_refuse(f'a {"Vulkan" if gfx == "vulkan" else "OpenGL"} game', 'the Android replay runs NVN games; the Vulkan and GL layers are built on Metal')
-    for on, what in ((glslc, 'shaders the game compiles at run time'), (vkcap or glcap, 'shaders the game makes at run time'), (nvn_gl, 'a second renderer\'s run-time GLSL'),
+def android_graphics(gfx, src, *, glslc, vkcap, glcap, nvn_gl, uedec, shader_need=None):
+    """What the Android path cannot build yet: the host runs NVN games (the Vulkan replay) and Vulkan games (the pass-through, dm/gfx/vkp); its OpenGL layer is Metal's. Every capture or decoder
+    below boots the game in the Mac host, which runs Apple-rewritten modules; a Vulkan game's SPIR-V capture is not needed (vkcap: said), as the pass-through takes the SPIR-V the game makes.
+    shader_need: what android_prereqs found missing for an NVN game's shaders (the translator, spirv-val)"""
+    if gfx == 'gl': android_refuse('an OpenGL game', 'the Android host runs NVN and Vulkan games; its OpenGL layer is built on Metal')
+    if gfx == 'nvn' and shader_need: raise BuildError(f'the Android build of an NVN game needs {shader_need}')
+    if vkcap: android_skip('the capture of the SPIR-V the game generates at run time', 'the pass-through (dm/gfx/vkp) hands the driver each module as the game makes it')
+    for on, what in ((glslc, 'shaders the game compiles at run time'), (glcap, 'shaders the game makes at run time'), (nvn_gl, 'a second renderer\'s run-time GLSL'),
                      (uedec, 'Unreal Engine shaders'), (gfx == 'nvn' and src['oodle_packs'][0], 'shader archives the game\'s own decoder reads'),
                      (gfx == 'nvn' and src['ue_legacy'][0], 'legacy Unreal Engine shader archives')):
         if on: android_refuse(what, 'their capture boots the game in the Mac host')
@@ -4400,8 +4412,8 @@ def parse_args(argv):
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'android'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another); android = experimental, untested on any phone: an APK and the game folder the app reads, '
-                    'in <stem>-android/ in the NSP folder (-o names the folder), with the commands that copy them to the phone; needs the Android NDK and SDK, a JDK and Gradle, and XLATE (a shader translator '
-                    'for this machine) on a machine other than a Mac (default: the PLATFORM setting, ios)')
+                    'in <stem>-android/ in the NSP folder (-o names the folder), with the commands that copy them to the phone, for NVN and Vulkan games; needs the Android NDK and SDK, a JDK and Gradle, and for an '
+                    'NVN game XLATE (a shader translator for this machine) on a machine other than a Mac (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump or NUP without one), a JPEG or PNG of any size: a game with its own icon '
                     'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else such an app\'s icon is blank)')
@@ -4647,7 +4659,7 @@ def _main(args, cleanup):
     if platform not in ('ios', 'mac', 'mac-app', 'android'): raise BuildError(f'PLATFORM / --platform must be ios, mac, mac-app or android: {platform}')
     android = platform == 'android'   # the APK and the game folder for a phone (android_options, android_prereqs, android_shaders, android_apk, android_game_folder)
     if android: android_options(args); prepare_xcode = False   # the settings of the Apple builds are skipped (said)
-    android_xlate = android_prereqs(repo, tool_env()) if android else None   # before the input is read: a machine without the Android tools stops here
+    android_xlate, android_shader_need = android_prereqs(repo, tool_env()) if android else (None, None)   # before the input is read: a machine without the Android tools stops here
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
     speedfix = getattr(args, 'acnh_speedfix', None)
@@ -4894,14 +4906,16 @@ def _main(args, cleanup):
     if runtime_python and (platform != 'mac-app' or gfx != 'nvn'):
         raise BuildError('--nvn-runtime-python requires --platform mac-app and an NVN game')
     glslc = gfx == 'nvn' and src['glslc_capture'][0]   # shaders the game compiles at run time, captured in the Mac host (capture_glslc)
-    vkcap = gfx == 'vulkan' and (src['vk_capture'][0] or bool(vk_want))   # SPIR-V shaders the game generates at run time, captured in the Mac host (capture_shaders)
+    vk_made = gfx == 'vulkan' and (src['vk_capture'][0] or bool(vk_want))   # SPIR-V shaders the game generates at run time
+    vkcap = vk_made and not android   # captured in the Mac host (capture_shaders) for the Metal translation; Android's pass-through takes them as the game makes them (android_graphics)
     glcap = gfx == 'gl' and not src.get('gl_fixed', (False,))[0] and (src['gl_capture'][0] or bool(gl_want))
     nvn_gl = gfx == 'nvn' and bool(gl_want)   # NVN presents, with run-time GLSL for a second renderer in the same program
     uedec = gfx == 'nvn' and src['ue_decode'][0]   # Unreal Engine shaders, Oodle-compressed in the paks' shader code archives, decoded in the Mac host (decode_ue_shaders)
-    if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
+    if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): ' + ('on Android the host\'s pass-through (dm/gfx/vkp) hands its SPIR-V to the driver; no shader library' if android else
+                                                                       'vk_shaders.py translates the shaders instead of the NVN shader chain'))
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
     if seen_shaders and gfx not in ('nvn', 'none'): raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
-    if android: android_graphics(gfx, src, glslc=glslc, vkcap=vkcap, glcap=glcap, nvn_gl=nvn_gl, uedec=uedec)   # what the Android path cannot build yet stops here, before the split
+    if android: android_graphics(gfx, src, glslc=glslc, vkcap=vk_made, glcap=glcap, nvn_gl=nvn_gl, uedec=uedec, shader_need=android_shader_need)   # what the Android path cannot build yet stops here, before the rewrite
     elif gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
@@ -4970,6 +4984,9 @@ def _main(args, cleanup):
     if gfx == 'none':
         ios = sh
         say('shaderless program: no game shader library')
+    elif gfx == 'vulkan' and android:   # the pass-through (dm/gfx/vkp) gives the driver the game's own SPIR-V: no library, and no DM_MSL_DIR in the game folder
+        ios = None
+        android_skip('the Vulkan shader library (vk_shaders.py)', 'it is the Metal translation; the Android host\'s pass-through (dm/gfx/vkp) hands the game\'s SPIR-V to the phone\'s driver')
     elif gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None
         ios = build_vk_shaders(py, repo, [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else []), sh, env, logs, g, mac=mac, provisional=bool(provisional or derived or ALLOW_DAMAGED), dlc_roms=dlc_roms)
@@ -5061,6 +5078,8 @@ def _main(args, cleanup):
         if user_icon or spare_icon: android_skip('--icon / --fallback-icon', 'the Android app has no game icon yet')
         if args.show_fps or (args.show_fps is None and SHOW_FPS): android_skip('the frame-rate counter', 'the Android app has none yet; DM_SHOW_FPS is the iPhone app\'s')
         if gfx == 'nvn': android_skip('the pipeline archive and the prewarm lists\' pipelines', 'they are Metal pipelines; the Vulkan replay keeps its own pipeline cache on the phone')
+        if gfx == 'vulkan': say('[RED] Vulkan game: the pass-through (dm/gfx/vkp) has run no game yet; what it does not do yet (BC textures on a phone without them, push descriptors, sparse binding, '
+                                'some console features) logs [RED] in the app\'s log.txt at the first call (dm/gfx/vkp/VKPASS.md, "What a Vulkan game would meet first")')
         apk = android_apk(repo, g, work, env, logs, out_ipa / f'{Path(g.get("ipa")).stem}.apk')
         android_game_folder(out_ipa / 'game', patched, romfs, dlc_roms, ios if gfx == 'nvn' else None, lambda: android_fonts(py, repo, work, env, logs), control, android_env(lang, env_file))
         rmtree(work / 'tmp')
