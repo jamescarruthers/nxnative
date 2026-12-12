@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Build the Android app of one game (dm/android/app/README.md): the host for Android with the app's front end, the app's JNI library, then the APK with Gradle.
+# Usage: scripts/build_apk.sh --game <base game title ID> [--transport process|inproc] [--release] [--lint] [--out <folder>]
+#   (GAME=<title ID> in the environment works as --game, as for make -C dm/host and build_ipa.sh)
+# The APK is debug-signed by default (the Android SDK's debug key, made on first use in the Android user folder below): installable by sideloading, never for a store. --release
+# builds it unsigned (sign it yourself before installing). It holds no game files: the game folder goes on the phone separately (README.md, "Game files").
+# Tools, each found as follows (the script stops and says what is missing):
+#   NDK      ANDROID_NDK_HOME, else /opt/ndk/android-ndk-r27c (r27c is what the host is built with)
+#   SDK      ANDROID_HOME (or ANDROID_SDK_ROOT), else /opt/android-sdk; needs platforms;android-35 and build-tools (sdkmanager "platforms;android-35" "build-tools;35.0.0")
+#   JDK 17+  java on PATH (or JAVA_HOME)
+#   Gradle   GRADLE, else gradle on PATH; 8.13 or later (Android Gradle Plugin 8.13). The plugin comes from Google's Maven repository and its libraries from Maven Central
+# Gradle's own cache and the Android user folder (the debug key) go under dm/android/app/.gradle-home and .android-home (git-ignored), not the home folder, unless
+# GRADLE_USER_HOME / ANDROID_USER_HOME are set. Output: <out>/<title ID>.apk (default dm/android/app/build/out). Exit status non-zero on any failure.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/.." && pwd)"
+app="$repo/dm/android/app"
+die() { echo "build_apk: $*" >&2; exit 1; }
+
+game="${GAME:-}" transport=process variant=debug lint=0 out="$app/build/out"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --game) game="${2:?--game needs a title ID}"; shift 2 ;;
+        --transport) transport="${2:?--transport needs process or inproc}"; shift 2 ;;
+        --release) variant=release; shift ;;
+        --lint) lint=1; shift ;;
+        --out) out="${2:?--out needs a folder}"; shift 2 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        *) die "unknown argument $1 (--help)" ;;
+    esac
+done
+py="${PYTHON:-python3}"
+if [ -z "$game" ]; then
+    echo "build_apk: no game: --game <base game title ID>. The profiles:" >&2
+    "$py" "$repo/dm/games/game.py" list | awk -F'\t' '{printf "  %s  %s\n", $1, $3}' >&2
+    exit 1
+fi
+[[ "$game" =~ ^[0-9A-Fa-f]{16}$ ]] || die "--game $game is not a 16-digit title ID"
+game="$(printf '%s' "$game" | tr a-f A-F)"
+label="$("$py" "$repo/dm/games/game.py" list | awk -F'\t' -v g="$game" '$1 == g { print $3 }')"
+[ -n "$label" ] || die "no profile dm/games/$game (dm/games/game.py list names them)"
+case "$transport" in process|inproc) ;; *) die "--transport must be process or inproc" ;; esac
+
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/ndk/android-ndk-r27c}"
+[ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ] || die "no NDK at $ANDROID_NDK_HOME (set ANDROID_NDK_HOME)"
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+[ -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || die "no Android SDK platform 35 under $ANDROID_HOME (sdkmanager --sdk_root=$ANDROID_HOME \"platforms;android-35\" \"build-tools;35.0.0\")"
+ls "$ANDROID_HOME/build-tools" 2>/dev/null | grep -q . || die "no build-tools under $ANDROID_HOME (sdkmanager \"build-tools;35.0.0\")"
+command -v java >/dev/null || die "no java on PATH (a JDK 17 or later)"
+gradle="${GRADLE:-$(command -v gradle || true)}"
+[ -n "$gradle" ] || die "no gradle on PATH (Gradle 8.13 or later; or GRADLE=<path to bin/gradle>)"
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$app/.gradle-home}"
+export ANDROID_USER_HOME="${ANDROID_USER_HOME:-$app/.android-home}"
+
+echo "== native: the host ($game, $transport transport) and the JNI library"
+jni="$app/build/native/$game-$transport"
+make -C "$app/native" GAME="$game" TRANSPORT="$transport" NDK="$ANDROID_NDK_HOME" OUT="$jni"
+for f in libdmapp.so libdmhost.so; do [ -s "$jni/jniLibs/arm64-v8a/$f" ] || die "native build made no $f"; done
+
+echo "== APK ($variant)"
+task="assemble$(tr a-z A-Z <<< "${variant:0:1}")${variant:1}"
+tasks=("$task"); [ "$lint" = 1 ] && tasks+=("lint$(tr a-z A-Z <<< "${variant:0:1}")${variant:1}")
+"$gradle" -p "$app" --no-daemon --console=plain "${tasks[@]}" \
+    -PdmGame="$game" -PdmLabel="$label" -PdmTransport="$transport" -PdmJniLibs="$jni/jniLibs"
+
+apk_dir="$app/build/outputs/apk/$variant"
+if [ "$variant" = debug ]; then apk="$apk_dir/nxnative-android-debug.apk"; else apk="$apk_dir/nxnative-android-release-unsigned.apk"; fi
+[ -f "$apk" ] || die "Gradle made no $apk"
+mkdir -p "$out"
+dest="$out/$game.apk"; [ "$variant" = release ] && dest="$out/$game-unsigned.apk"
+cp "$apk" "$dest"
+bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+unzip -l "$dest" | grep -q "lib/arm64-v8a/libdmhost.so" || die "$dest has no lib/arm64-v8a/libdmhost.so"
+if [ "$variant" = debug ]; then
+    "$bt/apksigner" verify --print-certs "$dest" | sed -n '1,2p' || die "apksigner does not verify $dest"
+    echo "built $dest (debug-signed with $ANDROID_USER_HOME/debug.keystore)"
+else
+    echo "built $dest (unsigned)"
+fi

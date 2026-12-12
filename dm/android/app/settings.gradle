@@ -1,0 +1,16 @@
+// The Android app shell (README.md). Built by scripts/build_apk.sh, which first stages the native libraries (native/Makefile) and passes the game's properties (-PdmGame, ...)
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'nxnative-android'

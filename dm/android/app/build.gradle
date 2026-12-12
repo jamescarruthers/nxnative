@@ -1,0 +1,62 @@
+// One module, no libraries: the activity is plain Java on the platform's own classes (README.md). Properties (scripts/build_apk.sh passes them):
+//   dmGame       the base game's title ID: the application ID is nxnative.android.t<title ID in lower case>, one app per game as on iOS (the host is built for one profile)
+//   dmLabel      the launcher's name for the app (default nxnative)
+//   dmTransport  process (default) or inproc: README.md, "Process model". process packs the host executable as lib/arm64-v8a/libdmhost.so and needs it extracted on install
+//   dmJniLibs    the folder of staged native libraries (default build/native/jniLibs, native/Makefile's)
+//   dmVersionCode, dmVersionName
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def prop = { String name, String dflt -> providers.gradleProperty(name).getOrElse(dflt) }
+def game = prop('dmGame', '')
+def transport = prop('dmTransport', 'process')
+if (!(transport in ['process', 'inproc'])) throw new GradleException("dmTransport must be process or inproc, not ${transport}")
+if (game && !(game ==~ /[0-9A-Fa-f]{16}/)) throw new GradleException("dmGame must be a 16-digit title ID, not ${game}")
+
+android {
+    namespace 'nxnative.android'
+    compileSdk 35
+    def ndkDir = System.getenv('ANDROID_NDK_HOME')
+    if (ndkDir) {   // AGP strips the native libraries with this NDK's llvm-strip; it wants the NDK's own version named too
+        ndkPath = ndkDir
+        def props = new Properties()
+        def sp = new File(ndkDir, 'source.properties')
+        if (sp.isFile()) { sp.withInputStream { props.load(it) }; if (props['Pkg.Revision']) ndkVersion = props['Pkg.Revision'] }
+    }
+
+    defaultConfig {
+        applicationId game ? "nxnative.android.t${game.toLowerCase()}" : 'nxnative.android'
+        minSdk 29          // the API level the host and the JNI library are built for (dm/host/Makefile.linux); the phones in view run 13 (API 33) or later
+        targetSdk 35
+        versionCode Integer.parseInt(prop('dmVersionCode', '1'))
+        versionName prop('dmVersionName', '0.1')
+        ndk { abiFilters 'arm64-v8a' }
+        // Android's string escapes (an apostrophe or quote ends or opens a string, a leading @ or ? is a reference); the XML entities are the plugin's
+        def label = prop('dmLabel', 'nxnative').replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"').replaceFirst(/^([@?])/, '\\\\$1')
+        resValue 'string', 'app_name', label
+        buildConfigField 'String', 'GAME_ID', "\"${game}\""
+        buildConfigField 'String', 'HOST_TRANSPORT', "\"${transport}\""
+    }
+    buildFeatures { buildConfig true }
+    sourceSets {
+        main { jniLibs.srcDirs = [prop('dmJniLibs', 'build/native/jniLibs')] }
+    }
+    packaging {
+        // process: the host is run as a program, so it must be a file in the native library folder, not a page-aligned entry of the APK
+        jniLibs { useLegacyPackaging = (transport == 'process') }
+    }
+    buildTypes {
+        release { minifyEnabled false }   // unsigned: scripts/build_apk.sh builds the debug type (debug-signed) unless asked for an unsigned release
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint {
+        abortOnError true
+        warningsAsErrors false
+        checkReleaseBuilds false
+        disable 'GradleDependency', 'OldTargetApi', 'ExpiredTargetSdkVersion', 'MissingApplicationIcon'
+    }
+}
