@@ -119,7 +119,9 @@ jobs:
           python-version: '3.14'
       - name: Install the NDK r27c and the SDK platform the app is built against
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_PACKAGE" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          # yes ends on a broken pipe when sdkmanager stops reading, which pipefail would count as this step's failure: only sdkmanager's own exit code counts
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_PACKAGE" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          test -f "$ANDROID_HOME/ndk/$NDK_PACKAGE/source.properties"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_PACKAGE" >> "$GITHUB_ENV"
           gradle --version | sed -n '1,4p'; java -version 2>&1 | head -1
       - name: Install the Python packages the tools import
