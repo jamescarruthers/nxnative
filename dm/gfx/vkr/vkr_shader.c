@@ -65,7 +65,7 @@ static char *slurp(const char *path, size_t *n) {
 }
 static const struct { const char *name; int kind; } k_kinds[] = {
     {DMSH_KIND_CBUF, VKR_BIND_CBUF}, {DMSH_KIND_C1, VKR_BIND_C1}, {DMSH_KIND_DRVCB, VKR_BIND_DRVCB}, {DMSH_KIND_SUPPORT, VKR_BIND_SUPPORT},
-    {DMSH_KIND_TEX, VKR_BIND_TEX}, {DMSH_KIND_SAMP_TEX, VKR_BIND_SAMP_TEX},
+    {DMSH_KIND_TEX, VKR_BIND_TEX}, {DMSH_KIND_SAMP_TEX, VKR_BIND_SAMP_TEX}, {DMSH_KIND_SAMP, VKR_BIND_SAMP}, {DMSH_KIND_SBUF, VKR_BIND_SBUF}, {DMSH_KIND_IMG, VKR_BIND_IMG},
 };
 static int stage_index(const char *s) {   // the reflection's stage name → NVN's stage order
     static const char *n[] = {"vs", "ps", "gs", "hs", "ds", "cs"};
@@ -97,7 +97,7 @@ static vkr_shader *shader_load(const char *key) {
     if ((int)vkr_json_num(j, "vk_format", -1) != DMSH_VK_FORMAT) { VKR_LOG("[RED] [vk] shader %s: reflection format %g, the replay reads %d", key, vkr_json_num(j, "vk_format", -1), DMSH_VK_FORMAT); ok = 0; }
     vkr_shader *s = &n->s;
     s->stage = stage_index(vkr_json_str(j, "stage"));
-    if (s->stage < 0 || s->stage > 4) { VKR_LOG("[RED] [vk] shader %s: stage %s is not a graphics stage this replay draws with", key, vkr_json_str(j, "stage") ? vkr_json_str(j, "stage") : "?"); ok = 0; }
+    if (s->stage < 0 || s->stage > VKR_CS) { VKR_LOG("[RED] [vk] shader %s: stage %s is not a stage this replay runs", key, vkr_json_str(j, "stage") ? vkr_json_str(j, "stage") : "?"); ok = 0; }
     s->vk_stage = s->stage >= 0 ? k_vk_stage[s->stage] : VK_SHADER_STAGE_VERTEX_BIT;
     const vkr_json *sc = vkr_json_get(j, "spec_constants");
     s->depth_spec = sc && sc->n > 0;
@@ -114,7 +114,14 @@ static vkr_shader *shader_load(const char *key) {
         o->set = (int)vkr_json_num(vk, "set", -1); o->binding = (int)vkr_json_num(vk, "binding", -1);
         o->type = (VkDescriptorType)(int)vkr_json_num(vk, "vk_type", -1); o->count = (int)vkr_json_num(vk, "count", 1);
         o->view_type = view_type_of(vkr_json_str(b, "msl_type"));
-        if (vkr_json_str(vk, "sampler_of")) o->kind = VKR_BIND_SAMP_TEX;   // the sampler half of a combined image sampler: the texture's binding is the descriptor
+        o->samp = -1; o->rw = vkr_json_get(b, "rw") && vkr_json_num(b, "rw", 0) != 0;
+        if (o->kind == VKR_BIND_SBUF && !vkr_json_get(b, "reg")) o->reg = -1;   // a storage buffer the reflection placed in no slot
+        if (vkr_json_str(vk, "sampler_of")) {   // the sampler half of a combined image sampler: the texture's binding is the descriptor, this one says where its sampler comes from
+            int sep = o->kind == VKR_BIND_SAMP ? o->reg : -1;
+            for (int t = 0; t < s->nb; t++) if (s->b[t].set == o->set && s->b[t].binding == o->binding && s->b[t].kind != VKR_BIND_SAMP_TEX) s->b[t].samp = sep;
+            if (o->kind != VKR_BIND_SAMP && o->kind != VKR_BIND_SAMP_TEX) VKR_LOG("[RED] [vk] shader %s: the sampler of a combined texture is of kind %s: taken from the texture's handle", key, kind);
+            o->kind = VKR_BIND_SAMP_TEX;
+        }
         if (o->set < 0 || o->binding < 0 || (int)o->type < 0) { ok = 0; break; }
         if (o->count != 1) VKR_LOG("[RED] [vk] shader %s: binding %s (%s) is an array of %d: descriptor arrays (texture pools) are not bound yet", key, vkr_json_str(b, "msl_name") ? vkr_json_str(b, "msl_name") : "?", kind, o->count);
         if (o->count == 0) { ok = 0; break; }
@@ -178,8 +185,11 @@ vkr_prog *vkr_prog_get(const prog_t *pt) {
         if (p->sh[s->stage]) { VKR_LOG("[RED] [vk] program %llu: two shaders of stage %d", (unsigned long long)pt->serial, s->stage); ok = 0; continue; }
         p->sh[s->stage] = s;
     }
-    if (ok && (!p->sh[0])) { VKR_LOG("[RED] [vk] program %llu has no vertex shader: compute and mesh programs are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
-    if (ok && (p->sh[2] || p->sh[3] || p->sh[4])) { VKR_LOG("[RED] [vk] program %llu: geometry and tessellation stages are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
+    int gfx = p->sh[0] || p->sh[1] || p->sh[2] || p->sh[3] || p->sh[4];
+    if (ok && p->sh[VKR_CS] && gfx) { VKR_LOG("[RED] [vk] program %llu holds a compute shader and graphics stages: not replayed", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && !p->sh[VKR_CS] && !p->sh[0]) { VKR_LOG("[RED] [vk] program %llu has no vertex shader: mesh programs are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && (p->sh[3] || p->sh[4])) { VKR_LOG("[RED] [vk] program %llu: tessellation stages are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && p->sh[2] && !g_vk.geometry) { VKR_LOG("[RED] [vk] program %llu has a geometry shader and the device no geometryShader feature: not drawn", (unsigned long long)pt->serial); ok = 0; }
     if (!ok) return NULL;
     // one set layout per stage set; the sets between hold the empty layout
     if (!g_empty_layout) { VkDescriptorSetLayoutCreateInfo e = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; vkCreateDescriptorSetLayout(g_vk.dev, &e, NULL, &g_empty_layout); }
@@ -196,7 +206,7 @@ vkr_prog *vkr_prog_get(const prog_t *pt) {
             set = b->set;
             lb[nl++] = (VkDescriptorSetLayoutBinding){(uint32_t)b->binding, b->type, (uint32_t)b->count, s->vk_stage, NULL};
         }
-        if (set < 0) set = st == 0 ? DMSH_VK_SET_VS : st == 1 ? DMSH_VK_SET_PS : st == 2 ? DMSH_VK_SET_GS : st == 3 ? DMSH_VK_SET_HS : DMSH_VK_SET_DS;
+        if (set < 0) set = st == 0 ? DMSH_VK_SET_VS : st == 1 ? DMSH_VK_SET_PS : st == 2 ? DMSH_VK_SET_GS : st == 3 ? DMSH_VK_SET_HS : st == 4 ? DMSH_VK_SET_DS : DMSH_VK_SET_CS;
         if (set >= (int)g_vk.props.limits.maxBoundDescriptorSets || set >= VKR_STAGES) { VKR_LOG("[RED] [vk] shader %s: set %d past the device's %u (repacking by the reflection's patch offsets is not written)", s->key, set, g_vk.props.limits.maxBoundDescriptorSets); ok = 0; }
         else {
             VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, nl, lb};

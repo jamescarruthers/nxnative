@@ -13,7 +13,7 @@ void vkr_log(const char *fmt, ...) {
 }
 
 #define VKR_DEF(f) PFN_##f f;
-VKR_GLOBAL_FNS(VKR_DEF) VKR_INSTANCE_FNS(VKR_DEF) VKR_DEVICE_FNS(VKR_DEF) VKR_OPTIONAL_DEVICE_FNS(VKR_DEF)
+VKR_GLOBAL_FNS(VKR_DEF) VKR_INSTANCE_FNS(VKR_DEF) VKR_DEVICE_FNS(VKR_DEF) VKR_OPTIONAL_DEVICE_FNS(VKR_DEF) VKR_OPTIONAL_INSTANCE_FNS(VKR_DEF)
 #undef VKR_DEF
 vkr_dev g_vk;
 
@@ -43,6 +43,17 @@ const vkr_feature vkr_features[] = {
     {"dcc.depthClipControl", VKR_WANTED, "NVN's default depth mode (near = -w) as the device's own clip space; without it the shaders' DMSH_VK_SPEC_DEPTH_GL rewrite"},
     {"ext.VK_KHR_index_type_uint8", VKR_WANTED, "NVN_INDEX_TYPE_UNSIGNED_BYTE index buffers (or VK_EXT_index_type_uint8)"},
     {"cbc.customBorderColors", VKR_WANTED, "sampler border colors other than the three Vulkan has (not used yet)"},
+    {"vk12.drawIndirectCount", VKR_WANTED, "indirect-count multi-draws (MultiDrawArrays / MultiDrawElementsIndirectCount) as vkCmdDraw*IndirectCount; without it they are not drawn"},
+    {"feature.multiDrawIndirect", VKR_OPTIONAL, "enabled when offered (indirect draws of more than one record)"},
+    {"feature.drawIndirectFirstInstance", VKR_WANTED, "a base instance in an indirect draw's record"},
+    {"vk12.hostQueryReset", VKR_WANTED, "a submission's occlusion query pool is reset on the host once it completed (Vulkan 1.2 requires it); without it SAMPLES_PASSED reports 0"},
+    {"feature.geometryShader", VKR_WANTED, "geometry shaders, native (without it a program with one is not drawn)"},
+    {"feature.fragmentStoresAndAtomics", VKR_WANTED, "pixel shaders that write storage buffers or images"},
+    {"feature.vertexPipelineStoresAndAtomics", VKR_WANTED, "vertex, tessellation and geometry shaders that write storage buffers or images"},
+    {"feature.shaderStorageImageReadWithoutFormat", VKR_WANTED, "storage images the translator declares with no format, read"},
+    {"feature.shaderStorageImageWriteWithoutFormat", VKR_WANTED, "storage images the translator declares with no format, written"},
+    {"feature.shaderStorageImageExtendedFormats", VKR_WANTED, "storage images of the extended formats (RG16F, R11G11B10F...)"},
+    {"feature.occlusionQueryPrecise", VKR_WANTED, "SAMPLES_PASSED counters as sample counts; without it a report may read 1 for any number of samples"},
 };
 const unsigned vkr_nfeatures = sizeof vkr_features / sizeof *vkr_features;
 
@@ -76,13 +87,32 @@ static int init_device(void) {
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&api);
     if (api < VK_API_VERSION_1_3) { VKR_LOG("[RED] [vk] the Vulkan loader offers %u.%u: the replay needs 1.3", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)); return 0; }
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "nxnative", 1, "dm-vkr", 1, VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL};
+    // the surface extensions, when the loader has them: the platform's window (VK_KHR_android_surface on Android) and the headless surface the Linux tests present to
+    uint32_t nie = 0; vkEnumerateInstanceExtensionProperties(NULL, &nie, NULL);
+    VkExtensionProperties *iext = calloc(nie ? nie : 1, sizeof *iext); vkEnumerateInstanceExtensionProperties(NULL, &nie, iext);
+    const char *ien[4]; uint32_t nien = 0;
+    g_vk.surface = has_ext(iext, nie, VK_KHR_SURFACE_EXTENSION_NAME);
+#ifdef __ANDROID__
+    g_vk.android = g_vk.surface && has_ext(iext, nie, "VK_KHR_android_surface");
+#endif
+    g_vk.headless = g_vk.surface && has_ext(iext, nie, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
+    free(iext);
+    if (g_vk.surface) ien[nien++] = VK_KHR_SURFACE_EXTENSION_NAME;
+    if (g_vk.android) ien[nien++] = "VK_KHR_android_surface";
+    if (g_vk.headless) ien[nien++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, nien, ien};
     VkResult r = vkCreateInstance(&ici, NULL, &g_vk.inst);
     if (r) { VKR_LOG("[RED] [vk] vkCreateInstance: %d", r); return 0; }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
 #define I(f) f = (PFN_##f)gipa(g_vk.inst, #f); if (!f) { VKR_LOG("[RED] [vk] no %s", #f); return 0; }
     VKR_INSTANCE_FNS(I)
 #undef I
+    g_vk.gipa = (void *(*)(VkInstance, const char *))gipa;
+#define OI(f) f = (PFN_##f)gipa(g_vk.inst, #f);
+    VKR_OPTIONAL_INSTANCE_FNS(OI)
+#undef OI
+    if (!vkDestroySurfaceKHR || !vkGetPhysicalDeviceSurfaceCapabilitiesKHR || !vkGetPhysicalDeviceSurfaceFormatsKHR) g_vk.surface = g_vk.android = g_vk.headless = 0;
+    if (!vkCreateHeadlessSurfaceEXT) g_vk.headless = 0;
     uint32_t nd = 0; vkEnumeratePhysicalDevices(g_vk.inst, &nd, NULL);
     if (!nd) { VKR_LOG("[RED] [vk] no Vulkan device"); return 0; }
     VkPhysicalDevice pd[16]; if (nd > 16) nd = 16; vkEnumeratePhysicalDevices(g_vk.inst, &nd, pd);
@@ -105,11 +135,12 @@ static int init_device(void) {
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
-    const char *en[8]; uint32_t nen = 0;
+    const char *en[16]; uint32_t nen = 0;
     void **tail = &f13.pNext;
     int has_dcc = has_ext(ext, ne, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME), has_u8k = has_ext(ext, ne, VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME),
         has_u8e = has_ext(ext, ne, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME), has_cbc = has_ext(ext, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     g_vk.emh = has_ext(ext, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);   // its dependency VK_KHR_external_memory is core in 1.1
+    g_vk.swapchain = g_vk.surface && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (has_dcc) { *tail = &dcc; tail = &dcc.pNext; }
     if (has_u8k || has_u8e) { *tail = &u8; tail = &u8.pNext; }
     if (has_cbc) { *tail = &cbc; tail = &cbc.pNext; }
@@ -136,6 +167,16 @@ static int init_device(void) {
     VkPhysicalDeviceVulkan13Features e13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; e13.dynamicRendering = 1; e13.synchronization2 = 1;
     VkPhysicalDeviceVulkan12Features e12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &e13}; e12.timelineSemaphore = 1;
     g_vk.mirror_clamp = e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+    g_vk.draw_indirect_count = e12.drawIndirectCount = f12.drawIndirectCount;
+    g_vk.host_query_reset = e12.hostQueryReset = f12.hostQueryReset;   // required by Vulkan 1.2: a submission's occlusion queries are reset on the host once it completed
+    g_vk.multi_draw_indirect = on.multiDrawIndirect = f->multiDrawIndirect;
+    g_vk.draw_indirect_first_instance = on.drawIndirectFirstInstance = f->drawIndirectFirstInstance;
+    g_vk.occlusion_precise = on.occlusionQueryPrecise = f->occlusionQueryPrecise;
+    g_vk.geometry = on.geometryShader = f->geometryShader;
+    g_vk.frag_stores = on.fragmentStoresAndAtomics = f->fragmentStoresAndAtomics;
+    g_vk.vtx_stores = on.vertexPipelineStoresAndAtomics = f->vertexPipelineStoresAndAtomics;
+    g_vk.img_rw_nofmt = (on.shaderStorageImageReadWithoutFormat = f->shaderStorageImageReadWithoutFormat) & (on.shaderStorageImageWriteWithoutFormat = f->shaderStorageImageWriteWithoutFormat);
+    on.shaderStorageImageExtendedFormats = f->shaderStorageImageExtendedFormats;
     VkPhysicalDeviceDepthClipControlFeaturesEXT edcc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceIndexTypeUint8FeaturesKHR eu8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT ecbc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -144,6 +185,7 @@ static int init_device(void) {
     if ((has_u8k || has_u8e) && u8.indexTypeUint8) { eu8.indexTypeUint8 = 1; *tail = &eu8; tail = &eu8.pNext; en[nen++] = has_u8k ? VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME : VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME; g_vk.u8 = 1; }
     if (has_cbc && cbc.customBorderColors) { ecbc.customBorderColors = 1; ecbc.customBorderColorWithoutFormat = cbc.customBorderColorWithoutFormat; *tail = &ecbc; tail = &ecbc.pNext; en[nen++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME; g_vk.cbc = 1; }
     if (g_vk.emh) en[nen++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;   // VK_KHR_external_memory is core in 1.1
+    if (g_vk.swapchain) en[nen++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_vk.qfam, 1, &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e12, 0, 1, &qci, 0, NULL, nen, en, &on};
@@ -155,6 +197,7 @@ static int init_device(void) {
 #define O(f) f = (PFN_##f)vkGetDeviceProcAddr(g_vk.dev, #f);
     VKR_OPTIONAL_DEVICE_FNS(O)
 #undef O
+    if (g_vk.swapchain && (!vkCreateSwapchainKHR || !vkAcquireNextImageKHR || !vkQueuePresentKHR)) g_vk.swapchain = 0;
     if (g_vk.emh) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT h = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &h};

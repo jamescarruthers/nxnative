@@ -6,10 +6,19 @@
 //   3. completion order: with the GPU held at a gate (vkr_test_gate), a submitted copy, event and fence are all still pending (the sync not ready, the event value and the
 //      copy's destination unchanged); once the gate opens all of them complete
 // Run once per pool backing (Makefile.linux check: DM_VK_POOL=import, then copy); the test checks the backing its pools got.
-// Usage: t_vk_nvn <fixture dir (vk_fixtures.py)> <output dir>
+//   4. presentation: a swapchain on a headless surface (VK_EXT_headless_surface) as the front end's window: the picture's place (letterbox, shape, crop, flip) read back from
+//      the swapchain image, a resize, the surface lost (presents offscreen again)
+//   5. the pipeline cache written to DM_PSO_ARCHIVE; with --cache-read, the file of an earlier run (the import run) was read at the start
+//   6. a separate texture with a separate sampler, and a storage buffer a pixel shader reads and writes
+//   7. indirect-count multi-draws (small: a record per draw, joined; large: one record), occlusion counters (samples passed across reports and resets), the render
+//      condition from landed reports and from reports still in flight
+//   8. compute: a dispatch writing a storage image and a storage buffer, then an indirect dispatch over the image's left half
+//   9. a geometry shader (native) that draws each triangle twice, the second mirrored
+// Usage: t_vk_nvn <fixture dir (vk_fixtures.py)> <output dir> [--cache-read]
 #include "game_profile.h"
 #include "../../nvn/hle_nvn.c"
 #include <sys/stat.h>
+#include <dirent.h>
 #include <errno.h>
 
 // the replay's test hooks (dm/gfx/vkr/vkr.h; not included here: this translation unit is the record layer's)
@@ -21,6 +30,11 @@ int vkr_screen(uint8_t **rgba, uint32_t *w, uint32_t *h, uint64_t *frame, uint64
 const char *vkr_pool_backing_of(uint64_t addr);
 const char *vkr_pool_mode(void);
 int vkr_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h, size_t row);
+int vkr_test_surface_headless(int width, int height);
+void vkr_test_present_readback(int on);
+void vkr_test_pipe_cache(uint64_t *loaded, uint64_t *saved, uint64_t *unsaved);
+void vkr_test_swapchain(uint32_t *w, uint32_t *h, uint64_t *presents, uint64_t *made, uint64_t *dropped);
+#include "../../vkr/vkr_front.h"
 
 static int g_fail, g_n;
 #define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); g_n++;                 \
@@ -36,8 +50,8 @@ enum { W = 64, H = 64, POOL = 8 << 20, NTEX = 512, NSAMP = 512 };
 static uint8_t *pool_mem; static NVNmemoryPool pool; static NVNbufferAddress pool_gpu;
 static size_t tex_at = 0x400000;   // textures from here, bump-allocated
 // pool layout (offsets)
-enum { O_TRI = 0x0, O_QUAD = 0x1000, O_IDX = 0x2000, O_UBO = 0x3000, O_EVENT = 0x4000, O_READ = 0x8000, O_CODE = 0x10000, O_TPOOL = 0x20000, O_SPOOL = 0x30000,
-       O_CMD = 0x100000, O_SRC = 0x200000, O_DST = 0x201000 };
+enum { O_TRI = 0x0, O_QUAD = 0x1000, O_IDX = 0x2000, O_UBO = 0x3000, O_EVENT = 0x4000, O_SSBO = 0x6000, O_READ = 0x8000, O_CODE = 0x10000, O_TPOOL = 0x20000, O_SPOOL = 0x30000,
+       O_CMD = 0x100000, O_MDI = 0x140000, O_CNT = 0x150000, O_REP = 0x151000, O_SRC = 0x200000, O_DST = 0x201000 };
 static NVNbufferAddress ga(size_t off) { return pool_gpu + off; }
 static uint8_t g_ctl_mem[3][64 * 1024];
 
@@ -57,13 +71,13 @@ static void cmd_init(NVNcommandBuffer *c, int k) {
     P(nvnCommandBufferAddControlMemory)(c, g_ctl_mem[k], sizeof g_ctl_mem[k]);
 }
 
-// A program of a vertex and a fragment shader. Its control sections are made here (NVN's 0x880-byte form: +0x704 the code length) and its code is bytes in the pool, so
-// the record layer keys it as a game's (hle_nvn.c prog_key); the fixture modules are then copied into the shader library under those keys.
-static uint8_t g_ctl[4][0x880];
-static void program_make(NVNprogram *p, int vs_ctl, int ps_ctl, const char *vs_fx, const char *ps_fx, const char *fxdir, const char *libdir) {
-    int ctl[2] = {vs_ctl, ps_ctl};
-    NVNshaderData sd[2];
-    for (int i = 0; i < 2; i++) {
+// A program of n shaders (vertex and fragment; vertex, geometry and fragment; compute alone). Its control sections are made here (NVN's 0x880-byte form: +0x704 the code
+// length) and its code is bytes in the pool, so the record layer keys it as a game's (hle_nvn.c prog_key); the fixture modules are then copied into the shader library under
+// those keys (the replay takes each one's stage from its reflection)
+static uint8_t g_ctl[16][0x880];
+static void program_make_n(NVNprogram *p, int n, const int *ctl, const char *const *fx, const char *fxdir, const char *libdir) {
+    NVNshaderData sd[6];
+    for (int i = 0; i < n; i++) {
         uint8_t *c = g_ctl[ctl[i]]; uint32_t ncode = 0x100;
         memset(c, 0, sizeof g_ctl[0]); memcpy(c + 0x704, &ncode, 4); c[0x10] = (uint8_t)(0xa0 + ctl[i]);
         uint8_t *code = pool_mem + O_CODE + ctl[i] * 0x100;
@@ -71,9 +85,8 @@ static void program_make(NVNprogram *p, int vs_ctl, int ps_ctl, const char *vs_f
         sd[i] = (NVNshaderData){ga(O_CODE + ctl[i] * 0x100), c};
     }
     P(nvnProgramInitialize)(p, &dev);
-    if (!P(nvnProgramSetShaders)(p, 2, sd)) { printf("ProgramSetShaders failed\n"); exit(1); }
-    const char *fx[2] = {vs_fx, ps_fx};
-    for (int i = 0; i < 2; i++) {
+    if (!P(nvnProgramSetShaders)(p, n, sd)) { printf("ProgramSetShaders failed\n"); exit(1); }
+    for (int i = 0; i < n; i++) {
         uint8_t key[8];
         if (!prog_key((const prog_t *)p, (unsigned)i, key)) { printf("no shader key for stage %d\n", i); exit(1); }
         char hex[17]; for (int k = 0; k < 8; k++) snprintf(hex + 2 * k, 3, "%02x", key[k]);
@@ -82,10 +95,14 @@ static void program_make(NVNprogram *p, int vs_ctl, int ps_ctl, const char *vs_f
             snprintf(src, sizeof src, "%s/%s_v.%s", fxdir, fx[i], ext); snprintf(dst, sizeof dst, "%s/%s_v.%s", libdir, hex, ext);
             FILE *in = fopen(src, "rb"), *out = fopen(dst, "wb");
             if (!in || !out) { printf("cannot copy %s to %s\n", src, dst); exit(1); }
-            char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+            char buf[65536]; size_t nr; while ((nr = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, nr, out);
             fclose(in); fclose(out);
         }
     }
+}
+static void program_make(NVNprogram *p, int vs_ctl, int ps_ctl, const char *vs_fx, const char *ps_fx, const char *fxdir, const char *libdir) {
+    const int ctl[2] = {vs_ctl, ps_ctl}; const char *const fx[2] = {vs_fx, ps_fx};
+    program_make_n(p, 2, ctl, fx, fxdir, libdir);
 }
 
 static void submit_wait(NVNqueue *q, NVNcommandHandle h, const char *what) {
@@ -96,7 +113,27 @@ static void submit_wait(NVNqueue *q, NVNcommandHandle h, const char *what) {
     EXPECT(name, 1, r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED || r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
     P(nvnSyncFinalize)(&s);
 }
-static uint32_t px(const uint8_t *img, int x, int y) { const uint8_t *p = img + ((size_t)y * W + x) * 4; return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static uint32_t pxw(const uint8_t *img, int w, int x, int y) { const uint8_t *p = img + ((size_t)y * w + x) * 4; return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static uint32_t px(const uint8_t *img, int x, int y) { return pxw(img, W, x, y); }
+// how many pixels of each half of the readback (pool_mem + O_READ) have the color
+#define HALVES_CS(what, lw, rw) do { const uint8_t *im_ = pool_mem + O_READ; int l_ = 0, r_ = 0;                                       \
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { uint32_t v = px(im_, x, y); if (x < 32) l_ += v == (lw); else r_ += v == (rw); } \
+    char n_[128]; snprintf(n_, sizeof n_, "%s: left half %08x", what, (uint32_t)(lw)); EXPECT(n_, 32 * 64, l_);                              \
+    snprintf(n_, sizeof n_, "%s: right half %08x", what, (uint32_t)(rw)); EXPECT(n_, 32 * 64, r_); } while (0)
+// Acquire the window's next texture, present it, and return the screen it made (the swapchain image with vkr_test_present_readback, else the offscreen copy); NULL = none came
+static uint8_t *present_grab(NVNqueue *q, NVNwindow *win, uint32_t *w, uint32_t *h) {
+    NVNsync acq; P(nvnSyncInitialize)(&acq, &dev); int i = -1;
+    P(nvnWindowAcquireTexture)(win, &acq, &i);
+    P(nvnSyncWait)(&acq, 10000000000ull);
+    P(nvnSyncFinalize)(&acq);
+    uint64_t c0 = 0, c1 = 0; vkr_screen(NULL, NULL, NULL, NULL, &c0);
+    P(nvnQueuePresentTexture)(q, win, i);
+    P(nvnQueueFinish)(q);
+    for (int t = 0; t < 500 && !(vkr_screen(NULL, NULL, NULL, NULL, &c1) && c1 > c0); t++) usleep(10000);
+    uint8_t *s = NULL;
+    if (!(vkr_screen(&s, w, h, NULL, &c1) && c1 > c0)) { free(s); printf("no screen came from the present\n"); *w = *h = 0; return NULL; }
+    return s;
+}
 
 // vertex states: stream 0, attribute 0 = position (RGB32F at 0), attribute 1 = RG32F texture coordinate or RGBA32F color at 12
 static void bind_vertex_layout(NVNcommandBuffer *c, int fmt1, int stride) {
@@ -122,6 +159,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 3) { fprintf(stderr, "usage: %s <fixture dir> <output dir>\n", argv[0]); return 2; }
     const char *fxdir = argv[1], *outdir = argv[2];
+    int cache_read = argc > 3 && !strcmp(argv[3], "--cache-read");
     mkdir(outdir, 0755);
     char libdir[1024]; snprintf(libdir, sizeof libdir, "%s/shaders", outdir); mkdir(libdir, 0755);
     vkr_shader_set_dir(libdir);
@@ -317,6 +355,299 @@ int main(int argc, char **argv) {
         EXPECT("gate open: the event is written when the sync is ready", 42, P(nvnEventGetValue)(&ev));
         EXPECT("gate open: the copy reached guest memory when the sync is ready", 0, memcmp(pool_mem + O_DST, want, 256));
         P(nvnSyncFinalize)(&s);
+    }
+
+    // ---------- 4. presentation through a swapchain (a headless surface stands for the front end's window) ----------
+    {
+        // both window textures hold the frame of part 1 (the acquire may return either)
+        NVNcommandBuffer c4; cmd_init(&c4, 2);
+        P(nvnCommandBufferBeginRecording)(&c4);
+        P(nvnCommandBufferCopyTextureToTexture)(&c4, &win_tex[wi < 0 ? 0 : wi], NULL, &full, &win_tex[wi < 0 ? 1 : 1 - wi], NULL, &full, 0);
+        submit_wait(&q, P(nvnCommandBufferEndRecording)(&c4), "window texture copy");
+#ifndef __ANDROID__
+        EXPECT("vkr_front_surface_android: no Android window on Linux", 0, vkr_front_surface_android((void *)&q, 100, 100));
+#endif
+        EXPECT("no window before a surface", 0, mtl_has_window());
+        int have = vkr_test_surface_headless(96, 80);
+#ifdef __ANDROID__
+        if (!have) printf("presentation: skipped, the device has no VK_EXT_headless_surface (the swapchain is tested on Linux; on a phone the app's window tests it)\n");
+#else
+        EXPECT("a headless surface (VK_EXT_headless_surface)", 1, have);
+#endif
+        if (have) {
+            EXPECT("a window once the surface is set", 1, mtl_has_window());
+            vkr_test_present_readback(1);
+            uint32_t sw4, sh4; uint64_t np, made, dropped;
+            // A: the default picture shape, 16:9 (1920x1080): 96x54 at y = 13 on the 96x80 image, black above and below; rows flipped (lower-left origin)
+            uint8_t *s4 = present_grab(&q, &win, &sw4, &sh4);
+            vkr_test_swapchain(&sw4, &sh4, &np, &made, &dropped);
+            EXPECT("swapchain width", 96, sw4); EXPECT("swapchain height", 80, sh4); EXPECT("swapchains made", 1, made); EXPECT("presents", 1, np);
+            if (s4) {
+                EXPECT_RGBA("16:9: (8, 5) above the picture is black", 0x000000ff, pxw(s4, 96, 8, 5));
+                EXPECT_RGBA("16:9: (8, 75) below the picture is black", 0x000000ff, pxw(s4, 96, 8, 75));
+                EXPECT_RGBA("16:9: (8, 60) = texel (0, 0) red", 0xff0000ff, pxw(s4, 96, 8, 60));
+                EXPECT_RGBA("16:9: (88, 20) = the clear color", 0x000040ff, pxw(s4, 96, 88, 20));
+                snprintf(path, sizeof path, "%s/swap_16x9.png", outdir); vkr_write_png(path, s4, 96, 80, 96 * 4);
+                free(s4);
+            }
+            // B: a square layer (mtl_present_layer): 80x80 at x = 8
+            mtl_present_layer(64, 64);
+            s4 = present_grab(&q, &win, &sw4, &sh4);
+            if (s4) {
+                EXPECT_RGBA("square: (4, 40) left of the picture is black", 0x000000ff, pxw(s4, 96, 4, 40));
+                EXPECT_RGBA("square: (20, 70) = texel (0, 0) red", 0xff0000ff, pxw(s4, 96, 20, 70));
+                EXPECT_RGBA("square: (20, 20) = texel (0, 1) blue", 0x0000ffff, pxw(s4, 96, 20, 20));
+                EXPECT_RGBA("square: (60, 20) = the clear color", 0x000040ff, pxw(s4, 96, 60, 20));
+                free(s4);
+            }
+            // C: a crop (32, 0) 32x32 of the texture fills the square picture: the lower-right quarter of the frame
+            P(nvnWindowSetCrop)(&win, 32, 0, 32, 32);
+            s4 = present_grab(&q, &win, &sw4, &sh4);
+            if (s4) {
+                EXPECT_RGBA("crop: (18, 70) = texel (1, 0) green", 0x00ff00ff, pxw(s4, 96, 18, 70));
+                EXPECT_RGBA("crop: (80, 5) = the clear color", 0x000040ff, pxw(s4, 96, 80, 5));
+                snprintf(path, sizeof path, "%s/swap_crop.png", outdir); vkr_write_png(path, s4, 96, 80, 96 * 4);
+                free(s4);
+            }
+            P(nvnWindowSetCrop)(&win, 0, 0, 0, 0);
+            // D: the window resized: the next present makes a swapchain of the new size (48x48 at y = 26)
+            vkr_front_resize(48, 100);
+            s4 = present_grab(&q, &win, &sw4, &sh4);
+            vkr_test_swapchain(&sw4, &sh4, &np, &made, &dropped);
+            EXPECT("resized: swapchain width", 48, sw4); EXPECT("resized: swapchain height", 100, sh4); EXPECT("resized: swapchains made", 2, made);
+            if (s4) {
+                EXPECT_RGBA("resized: (24, 10) above the picture is black", 0x000000ff, pxw(s4, 48, 24, 10));
+                EXPECT_RGBA("resized: (6, 66) = texel (0, 0) red", 0xff0000ff, pxw(s4, 48, 6, 66));
+                free(s4);
+            }
+            EXPECT("frames dropped", 0, dropped);
+            // E: the surface lost: no swapchain, presents go offscreen again
+            vkr_front_surface_lost();
+            EXPECT("surface lost: no window", 0, mtl_has_window());
+            vkr_test_swapchain(&sw4, &sh4, &np, &made, &dropped);
+            EXPECT("surface lost: no swapchain", 0, sw4);
+            mtl_present_layer(0, 0);
+            s4 = present_grab(&q, &win, &sw4, &sh4);
+            EXPECT("surface lost: the offscreen screen is the texture's size", W, sw4);
+            if (s4) { EXPECT_RGBA("surface lost: offscreen (8, 55) = red", 0xff0000ff, px(s4, 8, 55)); free(s4); }
+            vkr_test_present_readback(0);
+        }
+    }
+
+    // ---------- 6. a separate texture with a separate sampler, and a storage buffer read and written by a pixel shader ----------
+    {
+        NVNprogram prog_sep; program_make(&prog_sep, 0, 3, "vs", "ps_sep", fxdir, libdir);
+        NVNsamplerBuilder lb; NVNsampler lin;
+        P(nvnSamplerBuilderSetDevice)(&lb, &dev); P(nvnSamplerBuilderSetDefaults)(&lb);
+        P(nvnSamplerBuilderSetMinMagFilter)(&lb, NVN_MIN_FILTER_LINEAR, NVN_MAG_FILTER_LINEAR);
+        P(nvnSamplerBuilderSetWrapMode)(&lb, NVN_WRAP_MODE_CLAMP_TO_EDGE, NVN_WRAP_MODE_CLAMP_TO_EDGE, NVN_WRAP_MODE_CLAMP_TO_EDGE);
+        P(nvnSamplerInitialize)(&lin, &lb);
+        P(nvnSamplerPoolRegisterSampler)(&sp, 302, &lin);
+        static const float sb0[8] = {0, 0, 0.25f, 0, -1, -1, -1, -1};   // data[0] added to every texel; data[1] overwritten by the shader
+        memcpy(pool_mem + O_SSBO, sb0, sizeof sb0);
+        NVNcommandBuffer c6; cmd_init(&c6, 1);
+        P(nvnCommandBufferBeginRecording)(&c6);
+        P(nvnCommandBufferSetTexturePool)(&c6, &tp); P(nvnCommandBufferSetSamplerPool)(&c6, &sp);
+        const NVNtexture *col[1] = {&rt};
+        P(nvnCommandBufferSetRenderTargets)(&c6, 1, col, NULL, NULL, NULL);
+        bind_fixed_state(&c6, 0);
+        static const float black[4] = {0, 0, 0, 1};
+        P(nvnCommandBufferClearColor)(&c6, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+        P(nvnCommandBufferBindProgram)(&c6, &prog_sep, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        bind_vertex_layout(&c6, NVN_FORMAT_RG32F, 20);
+        P(nvnCommandBufferBindVertexBuffer)(&c6, 0, ga(O_TRI), sizeof tri);
+        P(nvnCommandBufferBindUniformBuffer)(&c6, NVN_SHADER_STAGE_VERTEX, 0, ga(O_UBO), 256);
+        P(nvnCommandBufferBindSeparateTexture)(&c6, NVN_SHADER_STAGE_FRAGMENT, 0, P(nvnDeviceGetSeparateTextureHandle)(&dev, 300));
+        P(nvnCommandBufferBindSeparateSampler)(&c6, NVN_SHADER_STAGE_FRAGMENT, 1, P(nvnDeviceGetSeparateSamplerHandle)(&dev, 302));
+        P(nvnCommandBufferBindStorageBuffer)(&c6, NVN_SHADER_STAGE_FRAGMENT, 2, ga(O_SSBO), 256);
+        P(nvnCommandBufferDrawArrays)(&c6, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        memset(pool_mem + O_READ, 0xcd, W * H * 4);
+        P(nvnCommandBufferCopyTextureToBuffer)(&c6, &rt, NULL, &full, ga(O_READ), 0);
+        submit_wait(&q, P(nvnCommandBufferEndRecording)(&c6), "separate texture and sampler, storage buffer");
+        // (8, 8): texel (0, 0) red plus data[0]'s blue 0.25; (31, 8): the linear separate sampler blends red and green (the default sampler is nearest)
+        EXPECT_RGBA("separate: (8, 8) = red + the storage buffer's blue", 0xff0040ff, px(img, 8, 8));
+        uint32_t v = px(img, 31, 8); int rr = v >> 24, gg = v >> 16 & 0xff;
+        printf("separate: (31, 8) = %08x\n", v);
+        EXPECT("separate: (31, 8) blends red and green (the linear separate sampler)", 1, rr > 110 && rr < 150 && gg > 105 && gg < 145 && rr + gg >= 250 && rr + gg <= 258);
+        EXPECT_RGBA("separate: (56, 56) outside: the clear color", 0x000000ff, px(img, 56, 56));
+        float wrote[4]; memcpy(wrote, pool_mem + O_SSBO + 16, 16);
+        EXPECT("storage buffer: the shader's write reached guest memory (z = 0)", 1, wrote[2] == 0.f);
+        EXPECT("storage buffer: the shader's write reached guest memory (w = 1)", 1, wrote[3] == 1.f);
+        EXPECT("storage buffer: data[1].x is a texture coordinate in [0, 1]", 1, wrote[0] >= 0.f && wrote[0] <= 1.f);
+        P(nvnCommandBufferFinalize)(&c6);
+    }
+
+    // ---------- 7. indirect-count multi-draws, occlusion counters, the render condition ----------
+    // quad A (indices 0-5, vertices 0-3) is the left half, yellow; quad B (indices 6-11, vertices 4-7) the whole target, magenta. No depth test: the later draw wins
+    {
+        static const float black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
+        uint8_t *mdi = pool_mem + O_MDI; uint32_t *cnt = (uint32_t *)(pool_mem + O_CNT);
+        // a scene of one submission: clear to black, then what rec records; returns the readback
+        #define SCENE(k, what, rec) do { NVNcommandBuffer c7; cmd_init(&c7, k); P(nvnCommandBufferBeginRecording)(&c7);                                    \
+            const NVNtexture *col[1] = {&rt}; P(nvnCommandBufferSetRenderTargets)(&c7, 1, col, NULL, NULL, NULL); bind_fixed_state(&c7, 0);        \
+            P(nvnCommandBufferClearColor)(&c7, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);                                                                 \
+            P(nvnCommandBufferBindProgram)(&c7, &prog_col, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);                              \
+            bind_vertex_layout(&c7, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(&c7, 0, ga(O_QUAD), sizeof quad);                    \
+            P(nvnCommandBufferBindUniformBuffer)(&c7, NVN_SHADER_STAGE_VERTEX, 0, ga(O_UBO), 256);                                                     \
+            rec                                                                                                                                         \
+            memset(pool_mem + O_READ, 0xcd, W * H * 4); P(nvnCommandBufferCopyTextureToBuffer)(&c7, &rt, NULL, &full, ga(O_READ), 0);                \
+            submit_wait(&q, P(nvnCommandBufferEndRecording)(&c7), what); P(nvnCommandBufferFinalize)(&c7); } while (0)
+        // the halves: how many pixels of each have the color
+        #define HALVES(what, lw, rw) do { int l_ = 0, r_ = 0; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { uint32_t v = px(img, x, y);      \
+                if (x < 32) l_ += v == (lw); else r_ += v == (rw); }                                                                                    \
+            char n_[128]; snprintf(n_, sizeof n_, "%s: left half %08x", what, (uint32_t)(lw)); EXPECT(n_, 32 * 64, l_);                                \
+            snprintf(n_, sizeof n_, "%s: right half %08x", what, (uint32_t)(rw)); EXPECT(n_, 32 * 64, r_); } while (0)
+
+        // indexed, stride 32 (not the records' 20 bytes): records B, A, B; up to 3 draws, the count 2 then 1
+        static const uint32_t el[3][5] = {{6, 1, 6, 0, 0}, {6, 1, 0, 0, 0}, {6, 1, 6, 0, 0}};
+        memset(mdi, 0xee, 0x100);
+        for (int i = 0; i < 3; i++) memcpy(mdi + 32 * i, el[i], 20);
+        *cnt = 2;
+        SCENE(1, "multi-draw elements, count 2 of 3", P(nvnCommandBufferMultiDrawElementsIndirectCount)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT,
+            ga(O_IDX), ga(O_MDI), ga(O_CNT), 3, 32););
+        HALVES("multi-draw elements, count 2 of 3", 0xffff00ff, 0xff00ffff);
+        *cnt = 1;
+        SCENE(1, "multi-draw elements, count 1 of 3", P(nvnCommandBufferMultiDrawElementsIndirectCount)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT,
+            ga(O_IDX), ga(O_MDI), ga(O_CNT), 3, 32););
+        HALVES("multi-draw elements, count 1 of 3", 0xff00ffff, 0xff00ffff);
+        // arrays, more than hle_nvn.c's MDI_INLINE draws (one OP_MULTI_DRAW record): fans of 4 vertices, records B, A, then B to the end; the count 2
+        enum { NBIG = 1100 };
+        static const uint32_t ar[2][4] = {{4, 1, 4, 0}, {4, 1, 0, 0}};
+        for (int i = 0; i < NBIG; i++) memcpy(mdi + 16 * i, ar[i == 1], 16);
+        *cnt = 2;
+        SCENE(1, "multi-draw arrays (1100 at most), count 2", P(nvnCommandBufferMultiDrawArraysIndirectCount)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLE_FAN, ga(O_MDI), ga(O_CNT), NBIG, 16););
+        HALVES("multi-draw arrays (1100 at most), count 2", 0xffff00ff, 0xff00ffff);
+
+        // occlusion: reset, A (32 x 64 samples), report, B (64 x 64), report (cumulative), reset, report; a timestamp report's counter field is 0
+        uint64_t *rep = (uint64_t *)(pool_mem + O_REP);
+        memset(rep, 0xab, 0x100);
+        SCENE(1, "occlusion counters",
+            P(nvnCommandBufferResetCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX));
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP));
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX + 12));
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 16));
+            P(nvnCommandBufferResetCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 32));
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_TIMESTAMP, ga(O_REP + 48)););
+        EXPECT("samples passed: after quad A", 32 * 64, rep[0]);
+        EXPECT("samples passed: after quad B (the count goes on)", 32 * 64 + 64 * 64, rep[2]);
+        EXPECT("samples passed: after a reset", 0, rep[4]);
+        EXPECT("a timestamp report: counter field 0", 0, rep[6]);
+        EXPECT("reports carry a timestamp", 1, rep[1] != 0xababababababababull && rep[1] != 0 && rep[3] >= rep[1]);
+
+        // the render condition from the landed reports (rep[0] = 2048, rep[2] = 6144): EQUAL is false (B not drawn), NOT_EQUAL true (A drawn), a disabled block drops a clear
+        SCENE(1, "render condition from landed reports",
+            P(nvnCommandBufferSetRenderEnableConditional)(&c7, NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL, ga(O_REP));
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX + 12));
+            P(nvnCommandBufferSetRenderEnableConditional)(&c7, NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL, ga(O_REP));
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX));
+            P(nvnCommandBufferSetRenderEnable)(&c7, 0);
+            P(nvnCommandBufferClearColor)(&c7, 0, white, NVN_CLEAR_COLOR_MASK_RGBA);
+            P(nvnCommandBufferSetRenderEnable)(&c7, 1););
+        HALVES("render condition from landed reports", 0xffff00ff, 0x000000ff);
+        // reports still in flight in the same submission: a timestamp's counter is known (0: equal to rep[11] = 0, so B is drawn, though memory still holds 7);
+        // a samples-passed result is unknown, so A is drawn (memory holds 1 and 2, which would compare not equal)
+        rep[8] = 1; rep[10] = 2; rep[12] = 7; rep[14] = 0;
+        SCENE(1, "render condition on reports in flight",
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_TIMESTAMP, ga(O_REP + 96));
+            P(nvnCommandBufferSetRenderEnableConditional)(&c7, NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL, ga(O_REP + 96));
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX + 12));
+            P(nvnCommandBufferReportCounter)(&c7, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 64));
+            P(nvnCommandBufferSetRenderEnableConditional)(&c7, NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL, ga(O_REP + 64));
+            P(nvnCommandBufferDrawElements)(&c7, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX));
+            P(nvnCommandBufferSetRenderEnable)(&c7, 1););
+        HALVES("render condition on reports in flight", 0xffff00ff, 0xff00ffff);
+        #undef SCENE
+        #undef HALVES
+    }
+
+    // ---------- 8. compute: a dispatch writing an image and a storage buffer, then an indirect dispatch over part of the image ----------
+    {
+        NVNprogram prog_cs; { const int ctl[1] = {4}; const char *const fx[1] = {"cs_img"}; program_make_n(&prog_cs, 1, ctl, fx, fxdir, libdir); }
+        NVNtexture itex; tex_make(&itex, NVN_FORMAT_RGBA8, W, H, NVN_TEXTURE_FLAGS_IMAGE);
+        P(nvnTexturePoolRegisterImage)(&tp, 310, &itex, NULL);
+        NVNimageHandle ih = P(nvnDeviceGetImageHandle)(&dev, 310);
+        float *sb = (float *)(pool_mem + O_SSBO + 0x100);
+        static const float c0[8] = {0.25f, 0.5f, 0.75f, 1, -1, -1, -1, -1};
+        memcpy(sb, c0, sizeof c0);
+        for (int run = 0; run < 2; run++) {
+            NVNcommandBuffer c8; cmd_init(&c8, 1);
+            P(nvnCommandBufferBeginRecording)(&c8);
+            P(nvnCommandBufferSetTexturePool)(&c8, &tp); P(nvnCommandBufferSetSamplerPool)(&c8, &sp);
+            P(nvnCommandBufferBindProgram)(&c8, &prog_cs, NVN_SHADER_STAGE_COMPUTE_BIT);
+            P(nvnCommandBufferBindStorageBuffer)(&c8, NVN_SHADER_STAGE_COMPUTE, 1, ga(O_SSBO + 0x100), 256);
+            P(nvnCommandBufferBindImage)(&c8, NVN_SHADER_STAGE_COMPUTE, 0, ih);
+            if (run == 0) P(nvnCommandBufferDispatchCompute)(&c8, W / 8, H / 8, 1);
+            else {   // the group counts read by the GPU: the left half only
+                static const uint32_t groups[3] = {W / 16, H / 8, 1};
+                memcpy(pool_mem + O_SSBO + 0x200, groups, sizeof groups);
+                P(nvnCommandBufferDispatchComputeIndirect)(&c8, ga(O_SSBO + 0x200));
+            }
+            P(nvnCommandBufferBarrier)(&c8, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+            memset(pool_mem + O_READ, 0xcd, W * H * 4);
+            P(nvnCommandBufferCopyTextureToBuffer)(&c8, &itex, NULL, &full, ga(O_READ), 0);
+            submit_wait(&q, P(nvnCommandBufferEndRecording)(&c8), run ? "indirect dispatch" : "dispatch");
+            P(nvnCommandBufferFinalize)(&c8);
+            if (run == 0) {
+                HALVES_CS("dispatch", 0x4080bfffu, 0x00ff00ffu);
+                EXPECT("dispatch: the shader's write reached guest memory (groups x)", 8, (long long)sb[4]);
+                EXPECT("dispatch: the shader's write reached guest memory (groups y, z, 1)", 1, sb[5] == 8.f && sb[6] == 1.f && sb[7] == 1.f);
+                sb[0] = 1; sb[1] = 0; sb[2] = 0; sb[3] = 1;   // the next run writes red where it runs
+            } else {
+                HALVES_CS("indirect dispatch (4 x 8 groups)", 0xff0000ffu, 0x00ff00ffu);
+                EXPECT("indirect dispatch: the group counts the shader saw (x)", 4, (long long)sb[4]);
+            }
+        }
+    }
+
+    // ---------- 9. a geometry shader: quad A (the left half, yellow) drawn as it is and mirrored, so the whole target is yellow ----------
+    {
+        NVNprogram prog_gs; { const int ctl[3] = {0, 5, 2}; const char *const fx[3] = {"vs", "gs_mirror", "ps_color"}; program_make_n(&prog_gs, 3, ctl, fx, fxdir, libdir); }
+        NVNcommandBuffer c9; cmd_init(&c9, 1);
+        P(nvnCommandBufferBeginRecording)(&c9);
+        const NVNtexture *col[1] = {&rt};
+        P(nvnCommandBufferSetRenderTargets)(&c9, 1, col, NULL, NULL, NULL);
+        bind_fixed_state(&c9, 0);
+        static const float black[4] = {0, 0, 0, 1};
+        P(nvnCommandBufferClearColor)(&c9, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+        P(nvnCommandBufferBindProgram)(&c9, &prog_gs, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_GEOMETRY_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        bind_vertex_layout(&c9, NVN_FORMAT_RGBA32F, 28);
+        P(nvnCommandBufferBindVertexBuffer)(&c9, 0, ga(O_QUAD), sizeof quad);
+        P(nvnCommandBufferBindUniformBuffer)(&c9, NVN_SHADER_STAGE_VERTEX, 0, ga(O_UBO), 256);
+        P(nvnCommandBufferDrawElements)(&c9, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX));
+        memset(pool_mem + O_READ, 0xcd, W * H * 4);
+        P(nvnCommandBufferCopyTextureToBuffer)(&c9, &rt, NULL, &full, ga(O_READ), 0);
+        submit_wait(&q, P(nvnCommandBufferEndRecording)(&c9), "geometry shader");
+        P(nvnCommandBufferFinalize)(&c9);
+        HALVES_CS("geometry shader (mirrored in x)", 0xffff00ffu, 0xffff00ffu);
+    }
+
+    // ---------- 5. the pipeline cache on disk (DM_PSO_ARCHIVE, set by Makefile.linux; the second run reads the first run's file: --cache-read) ----------
+    {
+        P(nvnQueueFinish)(&q);
+        uint64_t loaded, saved, unsaved;
+        vkr_test_pipe_cache(&loaded, &saved, &unsaved);
+        if (cache_read) EXPECT("pipeline cache: the earlier run's file was read", 1, loaded >= 32);   // lavapipe keeps no pipelines in its cache data: a header only
+        else EXPECT("pipeline cache: nothing to read in a fresh folder", 0, loaded);
+        EXPECT("pipeline cache: pipelines made and not saved yet", 1, cache_read || unsaved > 0);
+        mtl_arch_save(0, 1);
+        vkr_test_pipe_cache(&loaded, &saved, &unsaved);
+        EXPECT("pipeline cache: written (at least its header)", 1, saved >= 32);
+        EXPECT("pipeline cache: nothing left unsaved", 0, unsaved);
+        const char *dir = getenv("DM_PSO_ARCHIVE");
+        char cp[1200]; FILE *cf = NULL; uint8_t hdr[32] = {0};
+        DIR *dd = dir ? opendir(dir) : NULL; struct dirent *de;
+        while (dd && (de = readdir(dd))) if (!strncmp(de->d_name, "vk-", 3) && strstr(de->d_name, ".cache") && !strstr(de->d_name, ".tmp")) { snprintf(cp, sizeof cp, "%s/%s", dir, de->d_name); cf = fopen(cp, "rb"); break; }
+        if (dd) closedir(dd);
+        EXPECT("pipeline cache: the file is in DM_PSO_ARCHIVE", 1, cf != NULL);
+        if (cf) {
+            fseek(cf, 0, SEEK_END); long len = ftell(cf); fseek(cf, 0, SEEK_SET);
+            EXPECT("pipeline cache: the file holds what was written", (long long)saved, len);
+            uint32_t hv = 0; if (fread(hdr, 1, 32, cf) == 32) memcpy(&hv, hdr + 4, 4);
+            EXPECT("pipeline cache: a Vulkan cache header (version one)", 1, hv);
+            fclose(cf);
+        }
     }
 
     P(nvnQueueFinish)(&q);

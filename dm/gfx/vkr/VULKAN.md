@@ -16,9 +16,11 @@ Its own directory, not `dm/gfx/nvn`: the Mac and iOS builds compile every `dm/gf
 | [`vkr_format.c`](vkr_format.c) | the format table: every NVN format, its Vulkan texture and vertex formats, or `[RED]` with the reason |
 | [`vkr_tex.c`](vkr_tex.c) | textures (made at first use, uploaded from guest storage through `dm/gfx/tex`'s deswizzle), views, samplers, the texture and sampler pool registrations |
 | [`vkr_shader.c`](vkr_shader.c), [`vkr_json.c`](vkr_json.c) | the shader library of the translation chain's [Vulkan output](../../../docs/reference/shaders.md#vulkan-output-of-the-translation-chain) by shader key, its reflection, programs and their pipeline layouts |
-| [`vkr_pipe.c`](vkr_pipe.c) | graphics pipelines by key (dynamic rendering formats, vertex input, blend, topology class); the rest is dynamic state |
-| [`vkr_exec.c`](vkr_exec.c) | the record walk (`mtl_exec`), per-queue state, render passes, clears, draws, transfers; the opcode table `vkr_op_status` |
-| [`vkr_submit.c`](vkr_submit.c) | submissions, the completion thread, fences, the offscreen present (`vkr_screen`, `DM_NVN_SHOT`) |
+| [`vkr_pipe.c`](vkr_pipe.c) | graphics pipelines by key (dynamic rendering formats, vertex input, blend, topology class; the rest is dynamic state), compute pipelines, the pipeline cache on disk |
+| [`vkr_exec.c`](vkr_exec.c) | the record walk (`mtl_exec`), per-queue state, render passes, clears, draws, multi-draws, dispatches, transfers, occlusion queries, the render condition; the opcode table `vkr_op_status` |
+| [`vkr_submit.c`](vkr_submit.c) | submissions, the completion thread, fences, counters, the present (to the swapchain, else offscreen: `vkr_screen`, `DM_NVN_SHOT`) |
+| [`vkr_present.c`](vkr_present.c) | the front end's surface and its swapchain: acquire, the picture's placement (letterbox, shape, crop, flip), present; the front-end entry points |
+| [`vkr_front.h`](vkr_front.h) | what the Android front end calls (below) |
 | [`vkr_shot.c`](vkr_shot.c) | PNG / PPM writer |
 | [`vkr_stubs.c`](vkr_stubs.c) | the interface functions with nothing to do on Vulkan, or not written yet (each with its marker) |
 
@@ -28,7 +30,7 @@ Its own directory, not `dm/gfx/nvn`: the Mac and iOS builds compile every `dm/gf
 make -C dm/gfx/tests -f Makefile.linux GAME=<base game title ID> check
 ```
 
-builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool backing. The test ([`t_vk_nvn.c`](../tests/linux/t_vk_nvn.c)) calls the real NVN API of the record layer as a game would, with shaders from GLSL fixtures passed through the chain's own Vulkan output step ([`vk_fixtures.py`](../tests/linux/vk_fixtures.py)): a textured triangle into a window texture, read back and presented; indexed draws with a depth test on D24S8 and D32F whose near quad only survives NVN's depth mode, by depth clip control and by the specialization constant; and the completion order (with the GPU held at a gate, the sync, the event and a copy's destination all stay unwritten until it opens). The build's x86_64 pieces: [`hle_x86.py`](../tests/linux/hle_x86.py) (hle.h's arm64 stubs as an overlay), [`nvn_thunks_x86.py`](../tests/linux/nvn_thunks_x86.py) (the slot trampolines of `nvn_thunks.S`), [`x86_compat.h`](../tests/linux/x86_compat.h), and the host shims in [`t_vk_host.c`](../tests/linux/t_vk_host.c). The host's own Linux compat layer (`dm/host/linux`) is compiled from its sources unchanged.
+builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool backing. The test ([`t_vk_nvn.c`](../tests/linux/t_vk_nvn.c)) calls the real NVN API of the record layer as a game would, with shaders from GLSL fixtures passed through the chain's own Vulkan output step ([`vk_fixtures.py`](../tests/linux/vk_fixtures.py)): a textured triangle into a window texture, read back and presented; indexed draws with a depth test on D24S8 and D32F whose near quad only survives NVN's depth mode, by depth clip control and by the specialization constant; the completion order (with the GPU held at a gate, the sync, the event and a copy's destination all stay unwritten until it opens); presentation through a swapchain on a headless surface (`VK_EXT_headless_surface` stands for the phone's window: letterbox, layer shape, crop, flip, a resize, the surface lost); a separate texture with a separate sampler and a storage buffer a pixel shader writes; indirect-count multi-draws, occlusion counters across reports and resets and the render condition from landed and in-flight reports; a compute dispatch writing a storage image and buffer, and an indirect one; a geometry shader; and the pipeline cache written, then read by the second run (`--cache-read`). `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (Debian's `vulkan-validationlayers`) runs it under the validation layer. The build's x86_64 pieces: [`hle_x86.py`](../tests/linux/hle_x86.py) (hle.h's arm64 stubs as an overlay), [`nvn_thunks_x86.py`](../tests/linux/nvn_thunks_x86.py) (the slot trampolines of `nvn_thunks.S`), [`x86_compat.h`](../tests/linux/x86_compat.h), and the host shims in [`t_vk_host.c`](../tests/linux/t_vk_host.c). The host's own Linux compat layer (`dm/host/linux`) is compiled from its sources unchanged.
 
 ## Design
 
@@ -38,15 +40,33 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 - **State.** Viewport, scissor, cull mode, front face, topology, depth and stencil tests and ops, depth bias, blend constants, primitive restart, rasterizer discard and line width are Vulkan 1.3 dynamic state; a pipeline is keyed by program, attachment formats, vertex input, blend and write masks, polygon mode, depth clamp, logic op and the topology class.
 - **Shaders.** Sets as the chain emits them (vertex 0, pixel 1, ...), not repacked: a program whose sets pass `maxBoundDescriptorSets` is refused with a red line (the reflection's `patch` offsets would allow repacking). NVN's GL depth mode (near = -w): `negativeOneToOne` where the device has `VK_EXT_depth_clip_control`, else the shaders' `DMSH_VK_SPEC_DEPTH_GL` specialization constant (the test runs both). Uniform buffers bind as the reflection names them; `c[1]` from the reflection; the driver bank (`drvcb`) reads zeros (red).
 - **Origin.** A lower-left target keeps a positive viewport height and mirrored winding, and the present flips rows; an upper-left one gets a negative-height viewport.
+- **Multi-draws.** `MultiDraw*IndirectCount` is `vkCmdDraw*IndirectCount` (`drawIndirectCount`). The record layer writes a small call (up to 1024 draws) as one draw record per possible draw; the walk joins the run back into one call (same count address, primitive and buffers, a constant stride). A larger call is one `OP_MULTI_DRAW` record.
+- **Occlusion counters.** Each run of draws inside a pass, while samples-passed counting is on (from the first reset, or the first report for a game that never resets), is one Vulkan occlusion query (`PRECISE` when the device has `occlusionQueryPrecise`), ended at the pass end, a reset or a report. The completion thread adds the segments' results to the queue's count in record order, zeroes it at a reset and writes `{count, timestamp}` at a report, as nvn_mtl.m's visibility buffers do. Each submission keeps a pool of 4096 queries, reset on the host (`hostQueryReset`) when it completes. Other statistics counters report 0 (red).
+- **Render condition.** `SetRenderEnable(Conditional)` is evaluated on the CPU at replay, as on Metal (`VK_EXT_conditional_rendering` tests one 32-bit word against zero; NVN compares two 64-bit counters): from memory once the reports that write the operands have completed; a report in flight is known by what it will write (a timestamp report's counter is 0, `ReportValue` its value), a samples-passed result is unknown and the draw is made. A false block drops draws and clears.
+- **Compute.** The program bound with stage bit `0x20` is the queue's compute program, kept beside the graphics one. A dispatch runs outside any render pass with the stage's storage buffers, textures and storage images (an image bind's own view: one level, identity mapping, an sRGB format as its UNORM twin; the image in `GENERAL`); later commands see its writes through the conservative barrier.
+- **Geometry shaders** are native (`geometryShader`); the GL depth constant goes to the last stage before the rasterizer. Tessellation and transform feedback are not replayed yet (red).
+- **Pipeline cache.** One `VkPipelineCache` for every pipeline, read at the first pipeline and written by `mtl_arch_save` (the host calls it at its checkpoints and at exit) when pipelines were added since the last write: `vk-<vendorID>-<deviceID>.cache`, written to a `.tmp` file and renamed. Its folder is the one Metal keeps its pipeline archive in: `DM_PSO_ARCHIVE` (`off` = no file), else `pso_archive` beside the folder of `DM_PSO_USER` or `DM_SAVE`. A file whose header names another vendor, device or `pipelineCacheUUID` (a driver update) is ignored, and so is one the driver refuses.
+
+## Presentation (the front end's calls)
+
+[`vkr_front.h`](vkr_front.h) is the Android front end's interface; its three signatures stay as they are:
+
+| Call | What |
+|---|---|
+| `int vkr_front_surface_android(void *anative_window, int width, int height)` | Makes a `VkSurfaceKHR` from the `ANativeWindow *` (`VK_KHR_android_surface`; Android builds only, elsewhere it logs a red line and returns 0) and presents to it from the next frame; the size is the window's in pixels, used when the surface reports none. Returns 1 when the surface can be presented to. A surface set before replaces the one before it. Call it from `surfaceCreated` / `surfaceChanged` with a new window; the window must stay valid until `vkr_front_surface_lost` returns (`vkCreateAndroidSurfaceKHR` holds its own reference while the surface lives). |
+| `void vkr_front_surface_lost(void)` | The window is going (`surfaceDestroyed`): waits for the GPU work that uses it, destroys the swapchain and the surface, and presents offscreen again until the next surface. Returns once nothing uses the window. |
+| `void vkr_front_resize(int width, int height)` | The window's size changed: the swapchain is made again at the next present. |
+
+All three can be called from any thread (the front end's UI thread); they take the presentation lock, which a present holds from its acquire to its `vkQueuePresentKHR`. The swapchain: FIFO, at least three images (`minImageCount + 1`), the format matching the window texture's sRGB-ness so its bytes pass through unconverted, `currentExtent` (the requested size when the surface leaves it to the swapchain), identity transform when offered (pre-rotation is not handled: the compositor rotates). The picture is placed as on Metal: the layer shape (`mtl_present_layer`, `mtl_present_screen`), letterboxed with black bars unless within 1% of the window's aspect, the crop rectangle applied, rows flipped for a lower-left origin, copied with `vkCmdBlitImage` (nearest when the size is unchanged). An image is acquired with a one-second timeout; out-of-date and suboptimal results make the swapchain again, a lost surface goes back offscreen. Pacing: a frame period longer than 1.5 refreshes waits before the acquire; nothing else paces (FIFO blocks at the display's rate).
 
 ## Next steps, in order
 
-1. An Android surface for the present (`VkSurfaceKHR` from the front end's `ANativeWindow`, a swapchain, pacing from `mtl_fps_target`), and a first phone run of `t_vk_nvn` with the probe output compared (`vkr_coverage.py --probe`).
+1. A first phone run of `t_vk_nvn` (arm64 build: `Makefile.linux` `all-bin` with the NDK) with the probe output compared (`vkr_coverage.py --probe`), then the front end's surface on a real `ANativeWindow`: rotation (pre-transform), pacing from `mtl_fps_target`, present timing.
 2. The pool backing decided on the phone (import, copy, or a new AHardwareBuffer backing), with the import's interaction with the host's write-protected pool pages (`nvn_dirty.c`) checked there.
-3. The shader library as games ship it: the stamp check and the packed `.img` read; the driver bank (`drvcb`) and support-buffer contents as nvn_mtl.m fills them; separate samplers, storage buffers, images.
-4. Compute dispatch, then occlusion and statistics counters, conditional rendering, transform feedback.
+3. The shader library as games ship it: the stamp check and the packed `.img` read; the driver bank (`drvcb`) and support-buffer contents as nvn_mtl.m fills them; buffer images (texel buffers), texture and image pools as descriptor arrays.
+4. The alpha test (a specialization constant per compare function), tessellation (`OP_PATCH_SIZE`, the domain shader's mode from the reflection's `tess_mode`), transform feedback (`VK_EXT_transform_feedback`, the reflection's `tf` layout), `DrawTexture`, push constants, viewport swizzles; statistics counters other than samples passed.
 5. Texture coverage: BC decode on upload for Adreno (no BC), ASTC as stored, packed depth-stencil uploads and readbacks, multisample resolve paths, layered and multi-viewport rendering.
-6. Barriers narrowed from the conservative ones, and a pipeline cache.
+6. Barriers narrowed from the conservative ones (a dispatch and each pass end are full barriers now).
 
 ## Coverage
 
@@ -54,9 +74,9 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 
 ### Summary
 
-- Record opcodes (66): 2 handled by the queue, 25 implemented, 19 not yet, 20 partial
-- Interface functions (172): 56 implemented, 21 not yet, 60 nothing to do, 35 partial
-- Device features asked for (22): 3 optional, 4 required, 15 wanted
+- Record opcodes (66): 2 handled by the queue, 30 implemented, 12 not yet, 22 partial
+- Interface functions (172): 61 implemented, 20 not yet, 60 nothing to do, 31 partial
+- Device features asked for (33): 4 optional, 4 required, 25 wanted
 
 ### Record opcodes
 
@@ -82,14 +102,14 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `OP_BIND_VSTREAM` | partial |
 | `OP_BIND_VBUF` | implemented |
 | `OP_BIND_UBO` | implemented |
-| `OP_BIND_SSBO` | not yet |
+| `OP_BIND_SSBO` | implemented |
 | `OP_BIND_TEX` | partial |
-| `OP_BIND_SAMP` | not yet |
+| `OP_BIND_SAMP` | implemented |
 | `OP_STENCIL` | implemented |
 | `OP_POLY_OFFSET` | implemented |
 | `OP_DRAW` | partial |
 | `OP_DRAW_IDX` | partial |
-| `OP_DISPATCH` | not yet |
+| `OP_DISPATCH` | implemented |
 | `OP_BARRIER` | implemented |
 | `OP_SET_TEX_POOL` | implemented |
 | `OP_SET_SAMP_POOL` | implemented |
@@ -97,13 +117,13 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `OP_COPY_STRIDE` | implemented |
 | `OP_BLEND_COLOR` | implemented |
 | `OP_COPY_T2B` | partial |
-| `OP_BIND_IMG` | not yet |
+| `OP_BIND_IMG` | partial |
 | `OP_COPY_T2T` | partial |
-| `OP_RESET_COUNTER` | not yet |
+| `OP_RESET_COUNTER` | partial |
 | `OP_CLEAR_TEX` | partial |
 | `OP_CLEAR_BUF` | implemented |
 | `OP_DEPTH_CLAMP` | implemented |
-| `OP_RENDER_COND` | not yet |
+| `OP_RENDER_COND` | implemented |
 | `OP_FENCE_SYNC` | implemented |
 | `OP_TF_BIND` | not yet |
 | `OP_TF_STATE` | not yet |
@@ -117,7 +137,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `OP_ALPHA_REF` | not yet |
 | `OP_PUSH_CONST` | not yet |
 | `OP_DLSS` | not yet |
-| `OP_MULTI_DRAW` | not yet |
+| `OP_MULTI_DRAW` | implemented |
 | `OP_WAIT_EVENT` | handled by the queue |
 | `OP_WAIT_SYNC` | handled by the queue |
 | `OP_PATCH_SIZE` | not yet |
@@ -169,7 +189,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_b2tq_seal` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
 | `mtl_b2tq_set` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
 | `mtl_b2tq_release` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
-| `mtl_sb_snap_on` | nothing to do | vkr_stubs.c | compute is not replayed yet; no submit-time storage snapshots |
+| `mtl_sb_snap_on` | nothing to do | vkr_stubs.c | compute storage buffers are bound in the pools themselves; no submit-time snapshots (a Metal replay optimization) |
 | `mtl_cs_ro_mask` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
 | `mtl_sbq_begin` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
 | `mtl_sbq_take` | nothing to do | vkr_stubs.c | no submit-time snapshots on Vulkan (mtl_ub_snap_mode) |
@@ -199,7 +219,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_set_present_suspended` | not yet | vkr_stubs.c |  |
 | `mtl_drop_queued_presents` | nothing to do | vkr_stubs.c | presents are not queued: each completes with its submission |
 | `mtl_suspend_drain` | implemented | vkr_submit.c |  |
-| `mtl_arch_save` | not yet | vkr_stubs.c |  |
+| `mtl_arch_save` | implemented | vkr_pipe.c |  |
 | `mtl_warm_stop` | nothing to do | vkr_stubs.c | no pipeline prewarm on Vulkan yet |
 | `mtl_device` | not yet | vkr_stubs.c |  |
 | `mtl_device_classic` | not yet | vkr_stubs.c |  |
@@ -209,8 +229,8 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_ext_tex` | not yet | vkr_stubs.c |  |
 | `mtl_ext_tex_release` | not yet | vkr_stubs.c |  |
 | `mtl_present_ext` | not yet | vkr_stubs.c |  |
-| `mtl_present_layer` | partial | vkr_stubs.c | the offscreen present shows the whole texture; no surface to shape yet |
-| `mtl_present_screen` | partial | vkr_stubs.c | as mtl_present_layer |
+| `mtl_present_layer` | implemented | vkr_present.c |  |
+| `mtl_present_screen` | implemented | vkr_present.c |  |
 | `mtl_set_fstep_fine` | partial | vkr_stubs.c | no display yet: the answer of an offscreen replay |
 | `mtl_set_vrr_fps` | partial | vkr_stubs.c | no display yet: the answer of an offscreen replay |
 | `mtl_set_present_cap_fps` | partial | vkr_stubs.c | no display yet: the answer of an offscreen replay |
@@ -230,7 +250,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_exec` | partial | vkr_exec.c | record by record: what each opcode does is the opcode table (vkr_op_status) |
 | `mtl_sub_fill` | implemented | vkr_exec.c |  |
 | `mtl_exec_rest` | nothing to do | vkr_exec.c | no pass lookahead across handles yet |
-| `mtl_present` | partial | vkr_submit.c | offscreen only: the picture is copied to host memory (vkr_screen, DM_NVN_SHOT); no Android surface, crop, HDR or pacing yet |
+| `mtl_present` | partial | vkr_submit.c | a swapchain on the front end's surface, else offscreen (vkr_screen); no HDR; pacing past one refresh by waiting before the acquire |
 | `mtl_present_flush` | implemented | vkr_submit.c |  |
 | `mtl_present_test_stall` | nothing to do | vkr_stubs.c | no present thread: presents are copies in the submission order |
 | `mtl_display_hz` | partial | vkr_stubs.c | no display yet: the answer of an offscreen replay |
@@ -249,7 +269,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_drawable_ns_take` | partial | vkr_stubs.c | no display yet: the answer of an offscreen replay |
 | `mtl_bw` | nothing to do | vkr_stubs.c | a Metal replay statistic: reads zero |
 | `mtl_udc_saved_bytes` | nothing to do | vkr_stubs.c | a Metal replay statistic: reads zero |
-| `mtl_has_window` | partial | vkr_stubs.c | offscreen: no window |
+| `mtl_has_window` | implemented | vkr_stubs.c |  |
 | `mtl_fps_target` | partial | vkr_stubs.c | 60 (NVN's default interval); power modes, DM_FPS and the game's own 30 fps are not followed yet |
 | `mtl_warm_wait` | nothing to do | vkr_stubs.c | no pipeline prewarm runs on Vulkan yet: nothing to wait for |
 | `mtl_link_active` | not yet | vkr_stubs.c |  |
@@ -285,7 +305,7 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `mtl_read_texels` | implemented | vkr_tex.c |  |
 | `mtl_reg_tex` | implemented | vkr_tex.c |  |
 | `mtl_reg_tex_gone` | nothing to do | vkr_tex.c | capture replay only (nvn_replay.m) |
-| `mtl_reg_image` | partial | vkr_tex.c | registered like a texture; image (storage) binds are not bound yet |
+| `mtl_reg_image` | implemented | vkr_tex.c |  |
 | `mtl_tex_cpu_written` | implemented | vkr_tex.c |  |
 | `mtl_tex_linear_cpu_written` | implemented | vkr_tex.c |  |
 | `mtl_tex_write_subregion` | nothing to do | vkr_tex.c | WriteTexels writes the guest storage (hle_nvn.c write_region_bl) and marks the texture; the next use uploads it |
@@ -332,5 +352,16 @@ builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool b
 | `dcc.depthClipControl` | wanted | NVN's default depth mode (near = -w) as the device's own clip space; without it the shaders' DMSH_VK_SPEC_DEPTH_GL rewrite |
 | `ext.VK_KHR_index_type_uint8` | wanted | NVN_INDEX_TYPE_UNSIGNED_BYTE index buffers (or VK_EXT_index_type_uint8) |
 | `cbc.customBorderColors` | wanted | sampler border colors other than the three Vulkan has (not used yet) |
+| `vk12.drawIndirectCount` | wanted | indirect-count multi-draws (MultiDrawArrays / MultiDrawElementsIndirectCount) as vkCmdDraw*IndirectCount; without it they are not drawn |
+| `feature.multiDrawIndirect` | optional | enabled when offered (indirect draws of more than one record) |
+| `feature.drawIndirectFirstInstance` | wanted | a base instance in an indirect draw's record |
+| `vk12.hostQueryReset` | wanted | a submission's occlusion query pool is reset on the host once it completed (Vulkan 1.2 requires it); without it SAMPLES_PASSED reports 0 |
+| `feature.geometryShader` | wanted | geometry shaders, native (without it a program with one is not drawn) |
+| `feature.fragmentStoresAndAtomics` | wanted | pixel shaders that write storage buffers or images |
+| `feature.vertexPipelineStoresAndAtomics` | wanted | vertex, tessellation and geometry shaders that write storage buffers or images |
+| `feature.shaderStorageImageReadWithoutFormat` | wanted | storage images the translator declares with no format, read |
+| `feature.shaderStorageImageWriteWithoutFormat` | wanted | storage images the translator declares with no format, written |
+| `feature.shaderStorageImageExtendedFormats` | wanted | storage images of the extended formats (RG16F, R11G11B10F...) |
+| `feature.occlusionQueryPrecise` | wanted | SAMPLES_PASSED counters as sample counts; without it a report may read 1 for any number of samples |
 
 <!-- vkr_coverage.py: generated to here -->

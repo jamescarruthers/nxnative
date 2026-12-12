@@ -51,10 +51,16 @@ void vkr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
     X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdSetDepthBiasEnable) \
     X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetRasterizerDiscardEnable) X(vkCmdSetBlendConstants) X(vkCmdSetLineWidth) X(vkCmdSetDepthBounds) \
     X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
-    X(vkCmdCopyImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdBlitImage) X(vkCmdResolveImage)
-#define VKR_OPTIONAL_DEVICE_FNS(X) X(vkGetMemoryHostPointerPropertiesEXT)
+    X(vkCmdCopyImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdBlitImage) X(vkCmdResolveImage) \
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
+    X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkGetQueryPoolResults)
+#define VKR_OPTIONAL_DEVICE_FNS(X) X(vkGetMemoryHostPointerPropertiesEXT) \
+    X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
+// VK_KHR_surface and the platform's surface extension (loaded when the instance has them; vkr_present.c)
+#define VKR_OPTIONAL_INSTANCE_FNS(X) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
+    X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR) X(vkCreateHeadlessSurfaceEXT)
 #define VKR_DECL(f) extern PFN_##f f;
-VKR_GLOBAL_FNS(VKR_DECL) VKR_INSTANCE_FNS(VKR_DECL) VKR_DEVICE_FNS(VKR_DECL) VKR_OPTIONAL_DEVICE_FNS(VKR_DECL)
+VKR_GLOBAL_FNS(VKR_DECL) VKR_INSTANCE_FNS(VKR_DECL) VKR_DEVICE_FNS(VKR_DECL) VKR_OPTIONAL_DEVICE_FNS(VKR_DECL) VKR_OPTIONAL_INSTANCE_FNS(VKR_DECL)
 #undef VKR_DECL
 
 // ---------- the device (vkr_device.c) ----------
@@ -64,6 +70,9 @@ typedef struct {
     // what the device offers of what the layer asks for (the table vkr_features in vkr_device.c; each is enabled when offered)
     int emh, dcc, u8, cbc, logic_op, dual_src, independent_blend, depth_clamp, fill_non_solid, depth_bounds, aniso, bc, astc, wide_lines, depth_bias_clamp, mirror_clamp;
     VkDeviceSize import_align;   // minImportedHostPointerAlignment (VK_EXT_external_memory_host), 0 without the extension
+    int surface, headless, android, swapchain;   // instance: VK_KHR_surface, VK_EXT_headless_surface, VK_KHR_android_surface; device: VK_KHR_swapchain
+    int draw_indirect_count, multi_draw_indirect, draw_indirect_first_instance, occlusion_precise, host_query_reset, geometry, frag_stores, vtx_stores, img_rw_nofmt;   // features (vkr_features)
+    void *(*gipa)(VkInstance, const char *);     // vkGetInstanceProcAddr, for the platform's surface entry point (vkr_present.c)
 } vkr_dev;
 extern vkr_dev g_vk;
 int vkr_init(void);                       // once; 1 = a device is up. The replay functions call it themselves (mtl_init is not called by every host)
@@ -144,9 +153,11 @@ VkSampler vkr_default_sampler(void);
 void vkr_tex_collect(uint64_t completed);        // free textures released and no longer in flight
 
 // ---------- shaders and programs (vkr_shader.c) ----------
-enum { VKR_STAGES = 5 };                          // vertex, fragment, geometry, tessellation control, tessellation evaluation (NVN stage order); compute is stage 5
-enum { VKR_BIND_NONE, VKR_BIND_CBUF, VKR_BIND_C1, VKR_BIND_DRVCB, VKR_BIND_SUPPORT, VKR_BIND_TEX, VKR_BIND_SAMP_TEX, VKR_BIND_OTHER };
-typedef struct { int kind, reg, set, binding, count, view_type; VkDescriptorType type; char kind_name[16]; } vkr_binding;   // view_type: the image view type its declaration needs (-1 = not an image)
+enum { VKR_STAGES = 6, VKR_CS = 5 };              // vertex, fragment, geometry, tessellation control, tessellation evaluation, compute (NVN stage order); a program is graphics or compute
+enum { VKR_BIND_NONE, VKR_BIND_CBUF, VKR_BIND_C1, VKR_BIND_DRVCB, VKR_BIND_SUPPORT, VKR_BIND_TEX, VKR_BIND_SAMP_TEX, VKR_BIND_SAMP, VKR_BIND_SBUF, VKR_BIND_IMG, VKR_BIND_OTHER };
+// view_type: the image view type its declaration needs (-1 = not an image). samp: a combined texture's sampler, -1 = from the texture slot's own handle (NVN's combined handle),
+// else the separate sampler slot it comes from (handle type 2: a separate texture with a separate sampler). rw: a storage buffer or image the shader writes
+typedef struct { int kind, reg, set, binding, count, view_type, samp, rw; VkDescriptorType type; char kind_name[16]; } vkr_binding;
 typedef struct {
     int stage; char key[17]; VkShaderModule mod; VkShaderStageFlagBits vk_stage;
     vkr_binding *b; int nb;
@@ -157,6 +168,7 @@ typedef struct {
 typedef struct {
     uint64_t serial; int ok; vkr_shader *sh[VKR_STAGES];
     VkDescriptorSetLayout set_layout[VKR_STAGES]; VkPipelineLayout layout;
+    VkPipeline cpipe; int cpipe_tried;            // a compute program's pipeline (vkr_pipe_compute)
 } vkr_prog;
 vkr_prog *vkr_prog_get(const prog_t *p);         // NULL when a stage's shader is missing (one red line per key)
 int vkr_prog_set_of(const vkr_prog *p, int stage);   // the descriptor set of a stage's resources, -1 = none
@@ -173,6 +185,7 @@ typedef struct {
     uint32_t blend[8][2];                         // per attachment: enable | factors | ops, and its write mask
 } vkr_pipe_key;
 VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *p);
+VkPipeline vkr_pipe_compute(vkr_prog *p);        // a compute program's one pipeline; VK_NULL_HANDLE when it failed (one red line)
 
 // ---------- submissions (vkr_submit.c) ----------
 typedef struct vkr_sub vkr_sub;
@@ -182,13 +195,33 @@ int vkr_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize 
 void vkr_sub_post_event(volatile uint32_t *val, uint32_t mode, uint32_t v);
 void vkr_sub_post_counter(uint64_t addr, uint64_t value, int timestamp_only);
 void vkr_sub_post_sync(sync_t *s);
+// occlusion queries (NVN_COUNTER_TYPE_SAMPLES_PASSED): a query of the open submission's pool (0 = none left); at completion, in record order, a segment's result is added to
+// the queue's running count, a reset zeroes it, a report writes {count, timestamp}
+int vkr_sub_query(VkQueryPool *pool, uint32_t *idx);
+enum { VKR_Q_SEGMENT = 3, VKR_Q_ZERO, VKR_Q_REPORT };
+void vkr_sub_post_query(int kind, VkQueryPool pool, uint32_t idx, uint64_t addr);
 void vkr_sub_hold_tex(vkr_tex *x);               // keep the texture until this submission completes
 void vkr_defer_destroy_buffer(VkBuffer b, VkDeviceMemory m);   // after every submission made so far completes
 uint64_t vkr_fence_next(void);                    // the fence the open submission will commit with
 uint64_t vkr_completed(void);
 void vkr_wait_fence(uint64_t f);
+void vkr_queue_idle(void);                        // every submission and present queued so far has finished (vkQueueWaitIdle under the queue lock)
 void vkr_test_gate(uint64_t value);               // tests: submissions committed from now on wait until the test opens the gate to at least value (vkr_test_gate_open); 0 = none
 void vkr_test_gate_open(uint64_t value);
+
+// ---------- presentation (vkr_present.c; the front end's calls are vkr_front.h) ----------
+typedef struct {
+    int surface, acquired, readback;              // surface: a surface is set; readback: the image can be copied from (TRANSFER_SRC)
+    uint32_t index, acq_slot, w, h; VkFormat fmt;
+    VkSemaphore wait, signal; VkImage image;
+} vkr_swap_frame;
+int vkr_swap_acquire(vkr_swap_frame *f, VkFormat src_fmt, double period_s);   // 1 = an image (the present lock held until vkr_swap_present)
+void vkr_swap_record(VkCommandBuffer cb, const vkr_swap_frame *f, vkr_tex *x, const int crop[4], int flip, int to_src);
+void vkr_swap_finish_layout(VkCommandBuffer cb, const vkr_swap_frame *f);
+void vkr_swap_present(vkr_swap_frame *f, uint64_t fence, pthread_mutex_t *queue_mu);
+int vkr_present_has_surface(void);
+int vkr_present_wants_readback(void);
+int vkr_present_crop(uint32_t tw, uint32_t th, const int crop[4], int32_t r[4]);
 
 // ---------- replay (vkr_exec.c) ----------
 void vkr_exec_end_pass(void);                     // close the open render pass (before a transfer, a barrier, a submission's end)

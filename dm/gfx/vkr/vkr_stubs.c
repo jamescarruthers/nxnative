@@ -24,7 +24,7 @@ void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_
 void mtl_b2tq_seal(mtl_b2tq *t) { VKR_NOOP("mtl_b2tq_seal", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); (void)t; }
 void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base) { VKR_NOOP("mtl_b2tq_set", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); (void)t; (void)cmd_base; }
 void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence) { VKR_NOOP("mtl_b2tq_release", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); (void)t; (void)fence; }
-int mtl_sb_snap_on(void) { VKR_NOOP("mtl_sb_snap_on", "compute is not replayed yet; no submit-time storage snapshots"); return 0; }
+int mtl_sb_snap_on(void) { VKR_NOOP("mtl_sb_snap_on", "compute storage buffers are bound in the pools themselves; no submit-time snapshots (a Metal replay optimization)"); return 0; }
 uint32_t mtl_cs_ro_mask(uint64_t serial) { VKR_NOOP("mtl_cs_ro_mask", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); (void)serial; return 0; }
 mtl_sbq *mtl_sbq_begin(void) { VKR_NOOP("mtl_sbq_begin", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); return NULL; }
 void mtl_sbq_take(mtl_sbq *t, uint64_t addr, uint64_t size) { VKR_NOOP("mtl_sbq_take", "no submit-time snapshots on Vulkan (mtl_ub_snap_mode)"); (void)t; (void)addr; (void)size; }
@@ -34,7 +34,7 @@ void mtl_sbq_release(mtl_sbq *t, uint64_t fence) { VKR_NOOP("mtl_sbq_release", "
 int mtl_sub_stream_on(void) { VKR_NOOP("mtl_sub_stream_on", "one command buffer per submission"); return 0; }
 
 // ---------- present pacing and the display (no window yet: the Android surface comes later) ----------
-int mtl_has_window(void) { VKR_PARTIAL("mtl_has_window", "offscreen: no window"); return 0; }
+int mtl_has_window(void) { return vkr_present_has_surface(); }   // a surface from the front end (vkr_front.h)
 int mtl_display_hz(void) { VKR_PARTIAL("mtl_display_hz", "no display yet: the answer of an offscreen replay"); return 0; }
 int mtl_fps_target(void) { VKR_PARTIAL("mtl_fps_target", "60 (NVN's default interval); power modes, DM_FPS and the game's own 30 fps are not followed yet"); return 60; }
 int mtl_link_active(void) { VKR_TODO("mtl_link_active (display-link pacing)"); return 0; }
@@ -68,7 +68,6 @@ uint64_t mtl_drawable_ns_take(void) { VKR_PARTIAL("mtl_drawable_ns_take", "no di
 int mtl_probe_ramp_on(void) { VKR_PARTIAL("mtl_probe_ramp_on", "no display yet: the answer of an offscreen replay"); return 0; }
 
 // ---------- pipeline archive, prewarm, other back ends ----------
-void mtl_arch_save(int wait_ms, int ending) { (void)wait_ms; (void)ending; VKR_TODO("mtl_arch_save (a VkPipelineCache on disk)"); }
 void mtl_warm_stop(void) { VKR_NOOP("mtl_warm_stop", "no pipeline prewarm on Vulkan yet"); }
 void mtl_pc_claim(void) { VKR_NOOP("mtl_pc_claim", "no pipeline prewarm on Vulkan yet"); }
 void mtl_pso_line(char *out, size_t n) { VKR_NOOP("mtl_pso_line", "no pipeline prewarm on Vulkan yet"); if (out && n) out[0] = 0; }
@@ -150,9 +149,6 @@ uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_v
     return mtl_last_fence();
 }
 int mtl_depth_bounds_hw(void) { return vkr_init() && g_vk.depth_bounds; }   // the device's depthBounds feature (enabled when offered; vkr_device.c)
-// The picture's shape (a sized vi layer, a tall screen): the offscreen present keeps the texture's own size; the Android surface will take these
-void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; VKR_PARTIAL("mtl_present_layer", "the offscreen present shows the whole texture; no surface to shape yet"); }
-void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; VKR_PARTIAL("mtl_present_screen", "as mtl_present_layer"); }
 // HDR: the Vulkan present is SDR. The mode logic is nvn_mtl.m's own (a front end's menu reads it the same way); the requested mode is kept, and shown as Off
 static _Atomic int g_hdr_req;
 void mtl_present_edr(float potential, float live) { (void)potential; (void)live; VKR_PARTIAL("mtl_present_edr", "SDR present: the headroom is not used"); }

@@ -85,8 +85,8 @@ static void pool_add(const void *mem, uint64_t size, uint32_t flags) {
     vkr_pool *p = calloc(1, sizeof *p);
     p->base = (uint8_t *)mem; p->size = size; p->flags = flags;
     const char *m = vkr_pool_mode();
+    if (strcmp(m, "import") && strcmp(m, "copy") && strcmp(m, "auto")) { VKR_RED_ONCE("DM_VK_POOL=%s is not a backing (import, copy, auto): auto", m); m = "auto"; }
     int want_import = !strcmp(m, "import") || (!strcmp(m, "auto") && g_vk.emh);
-    if (strcmp(m, "import") && strcmp(m, "copy") && strcmp(m, "auto")) VKR_RED_ONCE("DM_VK_POOL=%s is not a backing (import, copy, auto): auto", m);
     if (want_import && import_create(p)) p->back = &k_import;
     else {
         if (want_import) VKR_LOG("[vk] pool %p size %#llx: the driver refused its pages as host memory (%s); it is copied instead", mem, (unsigned long long)size, g_vk.emh ? "import failed" : "no VK_EXT_external_memory_host");

@@ -100,11 +100,12 @@ $(B)/t_vk_nvn: $(B)/obj/t_vk_nvn.o $(OBJ)
 
 # Each pool backing (DM_VK_POOL) in its own run: import (VK_EXT_external_memory_host) and copy (explicit upload / download at submission boundaries)
 # The import run also saves its first presented frame with DM_NVN_SHOT, which must then exist
+# The pipeline cache (DM_PSO_ARCHIVE): the import run starts from an empty folder and writes it, the copy run reads that file (--cache-read)
 check: all
-	rm -f $(B)/out-import/shot-0.ppm
-	DM_VK_POOL=import DM_NVN_SHOT=0:$(B)/out-import/shot-0.ppm $(B)/t_vk_nvn $(B)/fx $(B)/out-import
+	rm -rf $(B)/out-import/shot-0.ppm $(B)/pso
+	DM_VK_POOL=import DM_PSO_ARCHIVE=$(B)/pso DM_NVN_SHOT=0:$(B)/out-import/shot-0.ppm $(B)/t_vk_nvn $(B)/fx $(B)/out-import
 	test -s $(B)/out-import/shot-0.ppm
-	DM_VK_POOL=copy $(B)/t_vk_nvn $(B)/fx $(B)/out-copy
+	DM_VK_POOL=copy DM_PSO_ARCHIVE=$(B)/pso $(B)/t_vk_nvn $(B)/fx $(B)/out-copy --cache-read
 	python3 ../vkr/vkr_coverage.py --check
 
 clean:

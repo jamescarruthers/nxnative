@@ -15,7 +15,7 @@ void *vkr_pool_take_writes(size_t *n);
 void vkr_pool_writes_done(void *w, size_t n);
 int vkr_pools_copying(void);
 
-typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr, value; } post_op;   // kind 0 event, 1 counter (value, timestamp), 2 timestamp only
+typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr, value; } post_op;   // kind 0 event, 1 counter (value, timestamp), 2 timestamp only, VKR_Q_* queries
 typedef struct { VkDescriptorPool *p; uint32_t n, cap; } pool_list;
 struct vkr_sub {
     VkCommandPool cpool; VkCommandBuffer cb; uint64_t fence;
@@ -25,6 +25,8 @@ struct vkr_sub {
     uint64_t *tex; uint32_t ntex, ctex;
     void *writes; size_t nwrites;
     void (*done)(void *); void *done_arg;   // a present's own completion work
+    VkSemaphore wait_bin, sig_bin;          // a present to a swapchain: the image's acquire, and what its present waits for
+    VkQueryPool qpool; uint32_t qn;         // occlusion queries: the pool (made at first use, kept with the submission) and how many this use took
     struct vkr_sub *next;
 };
 
@@ -34,6 +36,7 @@ static pthread_mutex_t g_rec_mu = PTHREAD_MUTEX_INITIALIZER;   // held from a su
 static pthread_t g_owner; static int g_owned;
 static vkr_sub *g_open, *g_free;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;        // the pending list, the fences
+static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;  // the queue (submissions, presents: Vulkan wants them externally synchronized)
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static vkr_sub *g_pend_head, *g_pend_tail;
 static uint64_t g_last;                     // the fence of the most recent commit
@@ -71,7 +74,8 @@ static void sub_recycle(vkr_sub *s) {
     // scratch: keep the first block, drop the rest (a large upload's block is not kept for ever)
     for (uint32_t i = 1; i < s->nscr; i++) vkr_buffer_drop(&s->scr[i]);
     s->nscr = s->nscr ? 1 : 0; s->scr_at = 0;
-    s->npost = 0; s->ntex = 0; s->writes = NULL; s->nwrites = 0; s->done = NULL; s->done_arg = NULL;
+    if (s->qn) { vkResetQueryPool(g_vk.dev, s->qpool, 0, s->qn); s->qn = 0; }   // host reset (hostQueryReset): ready for the submission's next use
+    s->npost = 0; s->ntex = 0; s->writes = NULL; s->nwrites = 0; s->done = NULL; s->done_arg = NULL; s->wait_bin = s->sig_bin = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_mu); s->next = g_free; g_free = s; pthread_mutex_unlock(&g_mu);
 }
 static void sub_open(void) {
@@ -100,11 +104,16 @@ static uint64_t sub_close(void) {
         pthread_mutex_lock(&g_mu);
         fence = s->fence = ++g_last;
         uint64_t gate = g_gate_value;
-        VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_tl, fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-        VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_gate, gate, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+        VkSemaphoreSubmitInfo sig[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_tl, fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
+                                        {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, s->sig_bin, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0}};
+        VkSemaphoreSubmitInfo wait[2]; uint32_t nwait = 0;
+        if (gate) wait[nwait++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_gate, gate, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+        if (s->wait_bin) wait[nwait++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, s->wait_bin, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
         VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, s->cb, 0};
-        VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, gate ? 1u : 0u, &wait, 1, &cbi, 1, &sig};
+        VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, nwait, wait, 1, &cbi, s->sig_bin ? 2u : 1u, sig};
+        pthread_mutex_lock(&g_queue_mu);
         VkResult r = vkQueueSubmit2(g_vk.queue, 1, &si, VK_NULL_HANDLE);
+        pthread_mutex_unlock(&g_queue_mu);
         if (r) VKR_LOG("[RED] [vk] vkQueueSubmit2: %d (fence %llu)", r, (unsigned long long)fence);
         for (uint32_t i = 0; i < s->ntex; i++) { vkr_tex *x = vkr_tex_by_serial(s->tex[i]); if (x) x->last_fence = fence; }
         if (g_pend_tail) g_pend_tail->next = s; else g_pend_head = s;
@@ -116,13 +125,23 @@ static uint64_t sub_close(void) {
     return fence;
 }
 
+// The queue idle: what a present waits for (its semaphore) has no fence, so a swapchain's semaphores are destroyed only after this (a resize, a lost surface: rare)
+void vkr_queue_idle(void) { pthread_mutex_lock(&g_queue_mu); vkQueueWaitIdle(g_vk.queue); pthread_mutex_unlock(&g_queue_mu); }
+
 // ---------- the completion thread ----------
+static uint64_t g_samples;   // the queue's samples-passed counter (NVN: zeroed by ResetCounter, every counted draw adds to it); completion thread only, so in submission order
 static void run_post(vkr_sub *s) {
     if (s->writes) vkr_pool_writes_done(s->writes, s->nwrites);
     uint64_t ts = nvn_timestamp_from_ns(guest_ns());
     for (uint32_t i = 0; i < s->npost; i++) {
         post_op *o = &s->post[i];
-        if (o->kind == 0) {
+        if (o->kind == VKR_Q_SEGMENT) {
+            uint64_t n = 0;
+            VkResult r = vkGetQueryPoolResults(g_vk.dev, (VkQueryPool)(uintptr_t)o->addr, o->v, 1, sizeof n, &n, sizeof n, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (r) VKR_RED_ONCE("an occlusion query's result: %d", r); else g_samples += n;
+        } else if (o->kind == VKR_Q_ZERO) g_samples = 0;
+        else if (o->kind == VKR_Q_REPORT) { uint64_t rec[2] = {g_samples, ts}; memcpy((void *)(uintptr_t)o->addr, rec, 16); }
+        else if (o->kind == 0) {
             _Atomic uint32_t *w = (_Atomic uint32_t *)o->val;
             if (o->mode == 1) atomic_fetch_add_explicit(w, o->v, memory_order_release); else atomic_store_explicit(w, o->v, memory_order_release);
         } else {
@@ -211,6 +230,22 @@ static post_op *post_add(void) {
 }
 void vkr_sub_post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post_op *o = post_add(); o->kind = 0; o->val = val; o->mode = mode; o->v = v; }
 void vkr_sub_post_counter(uint64_t addr, uint64_t value, int timestamp_only) { post_op *o = post_add(); o->kind = timestamp_only ? 2 : 1; o->addr = addr; o->value = value; }
+void vkr_sub_post_query(int kind, VkQueryPool pool, uint32_t idx, uint64_t addr) {
+    post_op *o = post_add(); o->kind = kind; o->v = idx; o->addr = kind == VKR_Q_SEGMENT ? (uint64_t)(uintptr_t)pool : addr;
+}
+enum { SUB_QUERIES = 4096 };
+int vkr_sub_query(VkQueryPool *pool, uint32_t *idx) {
+    vkr_sub *s = g_open; if (!s) { vkr_cb(); s = g_open; }
+    if (!g_vk.host_query_reset) { VKR_RED_ONCE("occlusion queries need hostQueryReset: SAMPLES_PASSED reports 0"); return 0; }
+    if (!s->qpool) {
+        VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, SUB_QUERIES, 0};
+        if (vkCreateQueryPool(g_vk.dev, &ci, NULL, &s->qpool)) { s->qpool = VK_NULL_HANDLE; VKR_RED_ONCE("vkCreateQueryPool failed: SAMPLES_PASSED reports 0"); return 0; }
+        vkResetQueryPool(g_vk.dev, s->qpool, 0, SUB_QUERIES);
+    }
+    if (s->qn >= SUB_QUERIES) { VKR_RED_ONCE("more than %d occlusion query segments in one submission: later draws are not counted", SUB_QUERIES); return 0; }
+    *pool = s->qpool; *idx = s->qn++;
+    return 1;
+}
 void vkr_sub_hold_tex(vkr_tex *x) {
     vkr_sub *s = g_open; if (!s) return;
     for (uint32_t i = s->ntex; i-- > 0 && i + 8 >= s->ntex; ) if (s->tex[i] == x->serial) return;   // the last few: a texture used draw after draw
@@ -237,8 +272,8 @@ uint64_t mtl_sub_commit(void) {
 }
 void mtl_sub_ready(uint64_t ns) { (void)ns; VKR_PARTIAL("mtl_sub_ready", "counter timestamps are taken at completion, not at the submission's GPU start"); }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { vkr_sub_post_event(val, mode, v); }
-void mtl_sub_counter(uint64_t addr, uint32_t type) {
-    if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != 0x10) VKR_RED_ONCE("counter type %u (queries other than timestamps) reports 0", type);
+void mtl_sub_counter(uint64_t addr, uint32_t type) {   // samples passed goes through vkr_exec.c's queries (VKR_Q_REPORT)
+    if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != 0x10) VKR_RED_ONCE("counter type %u (statistics other than timestamps and samples passed) reports 0", type);
     vkr_sub_post_counter(addr, 0, 0);
 }
 void mtl_sub_report_value(uint64_t addr, uint32_t v) { vkr_sub_post_counter(addr, v, 0); }
@@ -341,26 +376,61 @@ static void present_done(void *arg) {
     vkr_defer_destroy_buffer(j->b.buf, j->b.mem);   // its submission has completed: no GPU work uses it
     free(j);
 }
+static int screen_bpp(VkFormat f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 0;
+}
+// With a surface (vkr_present.c): the texture is copied into a swapchain image and presented; the offscreen screen gets that image too when a test or DM_NVN_SHOT asks.
+// Without one: the offscreen present, a copy into host memory (vkr_screen)
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], unsigned flags, uint64_t *copy) {
-    VKR_PARTIAL("mtl_present", "offscreen only: the picture is copied to host memory (vkr_screen, DM_NVN_SHOT); no Android surface, crop, HDR or pacing yet");
-    (void)period_s;
+    VKR_PARTIAL("mtl_present", "a swapchain on the front end's surface, else offscreen (vkr_screen); no HDR; pacing past one refresh by waiting before the acquire");
     if (copy) *copy = 0;
     if (!vkr_init() || !g_up) return mtl_sub_commit();
     vkr_tex *x = vkr_tex_get(t);
-    if (crop && (crop[2] || crop[3])) VKR_RED_ONCE("a present's crop rectangle is not applied (the whole texture is shown)");
     if (flags & PRESENT_VI_HDR) VKR_RED_ONCE("HDR presents are shown as SDR");
     VkFormat f = x ? x->fmt : VK_FORMAT_UNDEFINED;
-    int bpp = f == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 0;
+    int flip = (flags & PRESENT_ORIGIN_LL) != 0;
+    if (x && vkr_present_has_surface()) {
+        vkr_swap_frame sf;
+        if (!vkr_swap_acquire(&sf, f, period_s)) return mtl_sub_commit();   // no image to present to (a minimized window, a failed acquire): the frame is dropped
+        const char *shot = getenv("DM_NVN_SHOT");
+        int rb = sf.readback && (vkr_present_wants_readback() || (shot && *shot)) && screen_bpp(sf.fmt) == 4;
+        present_job *j = NULL;
+        if (rb) {
+            j = calloc(1, sizeof *j); j->w = sf.w; j->h = sf.h; j->f = sf.fmt; j->flip = 0; j->frame = g_frame;
+            if (!vkr_buffer_make(&j->b, (VkDeviceSize)j->w * j->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { free(j); j = NULL; rb = 0; }
+        }
+        sub_open();
+        VkCommandBuffer cb = g_open->cb;
+        vkr_exec_end_pass();
+        vkr_barrier_all(cb);
+        vkr_tex_use(cb, x, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkr_swap_record(cb, &sf, x, crop, flip, rb);
+        if (rb) {
+            VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {j->w, j->h, 1}};
+            vkCmdCopyImageToBuffer(cb, sf.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, j->b.buf, 1, &c);
+            vkr_swap_finish_layout(cb, &sf);
+            vkr_barrier_all(cb);
+            g_open->done = present_done; g_open->done_arg = j;
+        }
+        g_open->wait_bin = sf.wait; g_open->sig_bin = sf.signal;
+        uint64_t fence = sub_close();
+        vkr_swap_present(&sf, fence, &g_queue_mu);
+        return fence;
+    }
+    int32_t r[4];
+    if (x && !vkr_present_crop(x->t.d.width, x->t.d.height, crop, r)) return mtl_sub_commit();
+    int bpp = screen_bpp(f);
     if (f == VK_FORMAT_A2B10G10R10_UNORM_PACK32) VKR_RED_ONCE("an RGB10A2 window is shown as if it were RGBA8");
     if (!x || !bpp) { if (x) VKR_RED_ONCE("presenting a window texture of Vulkan format %d is not written", f); return mtl_sub_commit(); }
+    if (x && crop && (crop[2] || crop[3])) VKR_RED_ONCE("the offscreen present shows the crop rectangle at its own size (no picture shape: that is the swapchain's)");
     present_job *j = calloc(1, sizeof *j);
-    j->w = x->t.d.width; j->h = x->t.d.height; j->f = f; j->flip = (flags & PRESENT_ORIGIN_LL) != 0; j->frame = g_frame;
+    j->w = (uint32_t)r[2]; j->h = (uint32_t)r[3]; j->f = f; j->flip = flip; j->frame = g_frame;
     if (!vkr_buffer_make(&j->b, (VkDeviceSize)j->w * j->h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { free(j); return mtl_sub_commit(); }
     sub_open();
     VkCommandBuffer cb = g_open->cb;
     vkr_exec_end_pass();
     vkr_tex_use(cb, x, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {j->w, j->h, 1}};
+    VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {r[0], r[1], 0}, {j->w, j->h, 1}};
     vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, j->b.buf, 1, &c);
     vkr_barrier_all(cb);
     g_open->done = present_done; g_open->done_arg = j;

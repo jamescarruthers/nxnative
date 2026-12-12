@@ -179,7 +179,9 @@ void vkr_fmt_init(void) {
     for (int f = 1; f < 0xA3; f++) {
         const vkr_format *e = vkr_fmt(f);
         if (!e) continue;
-        if (e->tex) vkGetPhysicalDeviceFormatProperties(g_vk.phys, e->tex, &g_props[f][0]);
+        // A1B5G5R5 is VK_KHR_maintenance5's, which the device is not asked for: a format of an extension not enabled is not a valid query (the validation layer says so),
+        // so it counts as absent and the alternative is used
+        if (e->tex && e->tex != VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR) vkGetPhysicalDeviceFormatProperties(g_vk.phys, e->tex, &g_props[f][0]);
         if (e->alt) vkGetPhysicalDeviceFormatProperties(g_vk.phys, e->alt, &g_props[f][1]);
     }
 }

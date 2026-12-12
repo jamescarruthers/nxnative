@@ -21,14 +21,14 @@ const uint8_t vkr_op_status[OP_COUNT_] = {
     [OP_SIGNAL_EVENT] = VKR_OP_DONE, [OP_REPORT_COUNTER] = VKR_OP_PARTIAL, [OP_COPY_B2B] = VKR_OP_DONE, [OP_UPDATE_UB] = VKR_OP_DONE,
     [OP_SET_RT] = VKR_OP_PARTIAL, [OP_CLEAR_COLOR] = VKR_OP_PARTIAL, [OP_CLEAR_DS] = VKR_OP_PARTIAL, [OP_VIEWPORTS] = VKR_OP_PARTIAL, [OP_SCISSOR] = VKR_OP_DONE,
     [OP_DEPTH_RANGE] = VKR_OP_PARTIAL, [OP_BIND_PROGRAM] = VKR_OP_PARTIAL, [OP_BIND_STATE] = VKR_OP_PARTIAL, [OP_BIND_VATTR] = VKR_OP_DONE, [OP_BIND_VSTREAM] = VKR_OP_PARTIAL,
-    [OP_BIND_VBUF] = VKR_OP_DONE, [OP_BIND_UBO] = VKR_OP_DONE, [OP_BIND_SSBO] = VKR_OP_TODO, [OP_BIND_TEX] = VKR_OP_PARTIAL, [OP_BIND_SAMP] = VKR_OP_TODO,
-    [OP_STENCIL] = VKR_OP_DONE, [OP_POLY_OFFSET] = VKR_OP_DONE, [OP_DRAW] = VKR_OP_PARTIAL, [OP_DRAW_IDX] = VKR_OP_PARTIAL, [OP_DISPATCH] = VKR_OP_TODO,
+    [OP_BIND_VBUF] = VKR_OP_DONE, [OP_BIND_UBO] = VKR_OP_DONE, [OP_BIND_SSBO] = VKR_OP_DONE, [OP_BIND_TEX] = VKR_OP_PARTIAL, [OP_BIND_SAMP] = VKR_OP_DONE,
+    [OP_STENCIL] = VKR_OP_DONE, [OP_POLY_OFFSET] = VKR_OP_DONE, [OP_DRAW] = VKR_OP_PARTIAL, [OP_DRAW_IDX] = VKR_OP_PARTIAL, [OP_DISPATCH] = VKR_OP_DONE,
     [OP_BARRIER] = VKR_OP_DONE, [OP_SET_TEX_POOL] = VKR_OP_DONE, [OP_SET_SAMP_POOL] = VKR_OP_DONE, [OP_COPY_B2T] = VKR_OP_PARTIAL, [OP_COPY_STRIDE] = VKR_OP_DONE,
-    [OP_BLEND_COLOR] = VKR_OP_DONE, [OP_COPY_T2B] = VKR_OP_PARTIAL, [OP_BIND_IMG] = VKR_OP_TODO, [OP_COPY_T2T] = VKR_OP_PARTIAL, [OP_RESET_COUNTER] = VKR_OP_TODO,
-    [OP_CLEAR_TEX] = VKR_OP_PARTIAL, [OP_CLEAR_BUF] = VKR_OP_DONE, [OP_DEPTH_CLAMP] = VKR_OP_DONE, [OP_RENDER_COND] = VKR_OP_TODO, [OP_FENCE_SYNC] = VKR_OP_DONE,
+    [OP_BLEND_COLOR] = VKR_OP_DONE, [OP_COPY_T2B] = VKR_OP_PARTIAL, [OP_BIND_IMG] = VKR_OP_PARTIAL, [OP_COPY_T2T] = VKR_OP_PARTIAL, [OP_RESET_COUNTER] = VKR_OP_PARTIAL,
+    [OP_CLEAR_TEX] = VKR_OP_PARTIAL, [OP_CLEAR_BUF] = VKR_OP_DONE, [OP_DEPTH_CLAMP] = VKR_OP_DONE, [OP_RENDER_COND] = VKR_OP_DONE, [OP_FENCE_SYNC] = VKR_OP_DONE,
     [OP_TF_BIND] = VKR_OP_TODO, [OP_TF_STATE] = VKR_OP_TODO, [OP_RAST_DISCARD] = VKR_OP_DONE, [OP_VP_SWIZZLE] = VKR_OP_TODO, [OP_BIND_TEX1] = VKR_OP_PARTIAL,
     [OP_PRIM_RESTART] = VKR_OP_PARTIAL, [OP_BIND_UBO_SMALL] = VKR_OP_DONE, [OP_BIND_VBUF1] = VKR_OP_DONE, [OP_DRAW_TEX] = VKR_OP_TODO, [OP_ALPHA_REF] = VKR_OP_TODO,
-    [OP_PUSH_CONST] = VKR_OP_TODO, [OP_DLSS] = VKR_OP_TODO, [OP_MULTI_DRAW] = VKR_OP_TODO, [OP_WAIT_EVENT] = VKR_OP_QUEUE, [OP_WAIT_SYNC] = VKR_OP_QUEUE,
+    [OP_PUSH_CONST] = VKR_OP_TODO, [OP_DLSS] = VKR_OP_TODO, [OP_MULTI_DRAW] = VKR_OP_DONE, [OP_WAIT_EVENT] = VKR_OP_QUEUE, [OP_WAIT_SYNC] = VKR_OP_QUEUE,
     [OP_PATCH_SIZE] = VKR_OP_TODO, [OP_LINE_WIDTH] = VKR_OP_PARTIAL, [OP_AS_BUILD] = VKR_OP_TODO, [OP_AS_COPY] = VKR_OP_TODO, [OP_BIND_AS] = VKR_OP_TODO,
     [OP_RT_DISPATCH] = VKR_OP_TODO, [OP_DEPTH_BOUNDS] = VKR_OP_PARTIAL, [OP_REPORT_VALUE] = VKR_OP_DONE,
 };
@@ -42,7 +42,7 @@ typedef struct qstate {
     // render targets: copies of the record's texture snapshots (the record's memory goes after replay, not at completion)
     int rt_n; tex_t col[8]; view_t cview[8]; uint8_t has_col[8], has_cview[8];
     tex_t dep; view_t dview; uint8_t has_dep, has_dview;
-    const prog_t *prog;                                         // the host's immutable copy (own_prog_record), which lives on by serial
+    const prog_t *prog, *cprog;                                 // graphics and compute programs: the host's immutable copies (own_prog_record), which live on by serial
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     uint32_t vattr[16]; vs_st vstream[16]; range_t vbuf[16];
     range_t ubo[NSTAGE][UBO_SLOTS], ssbo[NSTAGE][SSBO_SLOTS];
@@ -52,6 +52,8 @@ typedef struct qstate {
     p_scissor sc;
     uint32_t st_cmp[2], st_wm[2], st_ref[2];                    // front, back
     p_poly_offset po; float blend_color[4]; p_prim_restart restart; int rast_discard; float line_width; p_depth_bounds dbnd; int depth_clamp;
+    int rc_skip;                                                // a render-enable block evaluated false is active: draws and clears are dropped
+    int occ_on;                                                 // samples-passed counting has begun
 } qstate;
 static qstate *g_queues, *S;
 static int g_dev_origin_ll = 1, g_depth_zero;
@@ -85,7 +87,7 @@ static qstate *cur(void) { if (!S) S = queue_state(0); return S; }
 
 // ---------- the open command buffer's replay state ----------
 enum { D_VP = 1, D_SC = 2, D_RAST = 4, D_DS = 8, D_BLENDC = 16, D_BIAS = 32, D_DBND = 64, D_ALL = 127 };
-typedef struct { VkDescriptorType type; VkBuffer buf; VkDeviceSize off, range; VkImageView view; VkSampler samp; } dslot;
+typedef struct { VkDescriptorType type; VkBuffer buf; VkDeviceSize off, range; VkImageView view; VkSampler samp; VkImageLayout layout; } dslot;   // layout 0: SHADER_READ_ONLY_OPTIMAL
 static struct {
     int open;                                                   // a render pass is open
     uint32_t w, h;                                              // its render area (also the target size a pending clear is checked against)
@@ -94,6 +96,8 @@ static struct {
     VkPipeline pipe; uint32_t dirty;
     VkDescriptorSetLayout set_layout[VKR_STAGES]; VkDescriptorSet set[VKR_STAGES]; dslot *last[VKR_STAGES]; int nlast[VKR_STAGES];
     VkBuffer sup_buf; VkDeviceSize sup_off; float sup_w, sup_h;   // the support buffer block of this submission
+    VkPipeline cpipe;                                             // the compute pipeline bound
+    int q_active; VkQueryPool q_pool; uint32_t q_idx;             // an occlusion query counting this pass's draws (ended with the pass, or at a counter reset or report)
 } R;
 static vkr_buffer g_zero;                                       // 64 KiB of zeros: unbound uniform buffers, the driver bank, missing vertex streams
 static VkImage g_dummy_img; static VkDeviceMemory g_dummy_mem; static VkImageView g_dummy_view[8]; static int g_dummy_ready;
@@ -175,8 +179,66 @@ static int rt_size(uint32_t *w, uint32_t *h) {
     *w = W; *h = H; return 1;
 }
 static int pending_clears(void) { int p = R.clr_d || R.clr_s; for (int i = 0; i < 8; i++) p |= R.clr_c[i]; return p; }
+// ---------- occlusion queries (NVN_COUNTER_TYPE_SAMPLES_PASSED) ----------
+// NVN: samples passed is one counter on the queue; ResetCounter zeroes it, every draw after adds the samples that passed, ReportCounter writes {count, timestamp} when the GPU
+// gets there. Here each run of draws inside one pass is a Vulkan occlusion query (a segment); a segment ends at the end of its pass, at a reset and at a report, and the
+// completion thread adds each segment's result to the count in record order (vkr_submit.c run_post). Counting starts at the first reset or, for a game that never resets, at
+// the first report (the GPU's counter runs from the queue's creation, so such a game reads the difference of two reports): as nvn_mtl.m does
+static void occ_end(void) {
+    if (!R.q_active) return;
+    vkCmdEndQuery(vkr_cb(), R.q_pool, R.q_idx);
+    vkr_sub_post_query(VKR_Q_SEGMENT, R.q_pool, R.q_idx, 0);
+    R.q_active = 0;
+}
+static void occ_begin(VkCommandBuffer cb) {   // before a draw, inside its pass
+    if (!cur()->occ_on || R.q_active) return;
+    if (!vkr_sub_query(&R.q_pool, &R.q_idx)) return;
+    vkCmdBeginQuery(cb, R.q_pool, R.q_idx, g_vk.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    R.q_active = 1;
+}
+static void counter_reset(uint32_t type) {
+    if (type != NVN_COUNTER_TYPE_SAMPLES_PASSED) { VKR_RED_ONCE("ResetCounter of counter type %u (statistics other than samples passed) is not replayed", type); return; }
+    occ_end(); cur()->occ_on = 1;
+    vkr_sub_post_query(VKR_Q_ZERO, VK_NULL_HANDLE, 0, 0);
+}
+
+// ---------- the render condition (SetRenderEnable / SetRenderEnableConditional) ----------
+// Evaluated here on the CPU, as nvn_mtl.m does (Metal has no predication; VK_EXT_conditional_rendering tests one 32-bit word against zero, not two 64-bit counters for
+// equality): from guest memory once the reports that write the operands have completed. A report still in flight is known by what it will write (a timestamp report's counter
+// is 0, ReportValue its value); a samples-passed result is unknown until it lands, and an unknown operand draws (occlusion culling only saves work). In a block evaluated
+// false, draws and clears are dropped
+typedef struct { uint64_t addr, fence, value; int known; } rc_ent;
+enum { RC_N = 1024, RC_PROBE = 8 };
+static rc_ent g_rc[RC_N]; static uint64_t g_rc_over;   // g_rc_over: a report found no slot; every operand is unknown until its fence completed
+// known: 1 the report will write value, 0 unknown until it lands, -1 never known (counter kinds the replay does not implement write a placeholder 0)
+static void rc_note(uint64_t addr, int known, uint64_t value) {
+    uint64_t f = vkr_fence_next(), done = vkr_completed(); uint32_t h = (uint32_t)((addr >> 3) * 0x9E3779B1u) % RC_N;
+    for (int k = 0; k < RC_PROBE; k++) {
+        rc_ent *e = &g_rc[(h + k) % RC_N];
+        if (e->addr == addr || !e->addr || e->fence <= done) { *e = (rc_ent){addr, known < 0 ? UINT64_MAX : f, value, known > 0}; return; }
+    }
+    g_rc_over = f;
+}
+static int rc_value(uint64_t addr, uint64_t *v) {   // 0 = unknown now
+    uint64_t done = vkr_completed(); uint32_t h = (uint32_t)((addr >> 3) * 0x9E3779B1u) % RC_N;
+    if (g_rc_over > done) return 0;
+    for (int k = 0; k < RC_PROBE; k++) {
+        rc_ent *e = &g_rc[(h + k) % RC_N];
+        if (e->addr == addr && e->fence > done) { *v = e->value; return e->known; }
+    }
+    if (!addr || !mtl_addr(addr, 8, &(void *){0}, &(uint64_t){0})) return 0;   // not guest memory the replay knows
+    *v = *(const volatile uint64_t *)(uintptr_t)addr;
+    return 1;
+}
+static void render_cond(const p_render_cond *rc) {
+    if (rc->mode >= 2) { cur()->rc_skip = rc->mode == 3; return; }
+    uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
+    cur()->rc_skip = known && (rc->mode ? x == y : x != y);   // mode 0 draws if equal, 1 if not equal
+}
+
 static void pass_end_raw(void) {
     if (!R.open) return;
+    occ_end();
     vkCmdEndRendering(vkr_cb());
     R.open = 0; R.need_barrier = 1;
 }
@@ -230,7 +292,7 @@ void vkr_exec_end_pass(void) {
 void vkr_exec_sub_begin(void) {
     memset(R.set, 0, sizeof R.set); memset(R.set_layout, 0, sizeof R.set_layout);
     for (int i = 0; i < VKR_STAGES; i++) { free(R.last[i]); R.last[i] = NULL; R.nlast[i] = 0; }
-    R.pipe = VK_NULL_HANDLE; R.dirty = D_ALL; R.need_barrier = 1; R.sup_buf = VK_NULL_HANDLE; R.open = 0;
+    R.pipe = VK_NULL_HANDLE; R.dirty = D_ALL; R.need_barrier = 1; R.sup_buf = VK_NULL_HANDLE; R.open = 0; R.q_active = 0; R.cpipe = VK_NULL_HANDLE;
 }
 void vkr_exec_sub_end(void) {
     vkr_exec_end_pass();
@@ -251,6 +313,7 @@ static VkRect2D clear_rect(uint32_t w, uint32_t h, int *full) {
     return (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
 }
 static void clear_color(const p_clear_color *c) {
+    if (cur()->rc_skip) return;
     qstate *q = cur();
     if (c->index < 0 || c->index >= q->rt_n || !q->has_col[c->index] || !(c->mask & 0xf)) return;
     if ((c->mask & 0xf) != 0xf) { VKR_RED_ONCE("a color clear with channel mask %#x is not replayed (only whole-pixel clears are; it needs a masked draw)", c->mask); return; }
@@ -266,6 +329,7 @@ static void clear_color(const p_clear_color *c) {
     vkCmdClearAttachments(vkr_cb(), 1, &a, 1, &r);
 }
 static void clear_ds(const p_clear_ds *c) {
+    if (cur()->rc_skip) return;
     qstate *q = cur();
     if (!q->has_dep) return;
     vkr_tex *x = vkr_tex_get(&q->dep); if (!x) return;
@@ -394,7 +458,7 @@ static int support_block(VkBuffer *buf, VkDeviceSize *off) {
     return 1;
 }
 // One stage's descriptors as slots; returns -1 when the draw cannot be made (a binding this replay cannot fill), else whether a texture must leave the pass (needs a layout change)
-typedef struct { vkr_tex *x; } tex_use;
+typedef struct { vkr_tex *x; VkImageLayout layout; } tex_use;   // a texture a stage reads (SHADER_READ_ONLY_OPTIMAL) or an image it reads and writes (GENERAL)
 static int stage_slots(int st, const vkr_shader *s, dslot *out, tex_use *uses, int *nuse, VkCommandBuffer cb, int probe_only) {
     qstate *q = cur();
     int leave = 0;
@@ -425,22 +489,63 @@ static int stage_slots(int st, const vkr_shader *s, dslot *out, tex_use *uses, i
                 int slot = b->reg; uint64_t h = slot >= 0 && slot < TEX_SLOTS ? q->tex[st][slot] : 0;
                 vkr_reg_tex rt; int have = 0;
                 int tid = (int)(h & 0xfffff), sid = (int)(h >> 20 & 0xfff);
+                if (b->samp >= 0) sid = b->samp < SAMP_SLOTS ? (int)(q->samp[st][b->samp] >> 20 & 0xfff) : 0;   // handle type 2: the separate sampler slot's handle (sampler ID << 20)
                 if (h || slot < NVN_SEPTEX_SLOT0) have = vkr_reg_tex_get(q->tex_base + tid, &rt);
-                if (slot >= NVN_SEPTEX_SLOT0) VKR_RED_ONCE("separate textures (slot %d) are sampled with a default sampler: separate samplers are not bound yet", slot);
+                if (slot >= NVN_SEPTEX_SLOT0 && b->samp < 0 && b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    VKR_RED_ONCE("a separate texture (slot %d) sampled with no separate sampler named by the reflection: a default sampler", slot);
                 vkr_tex *x = have ? vkr_tex_get(&rt.copy) : NULL;
                 d->view = VK_NULL_HANDLE;
                 if (x) {
                     if (x->cpu_dirty || x->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) leave = 1;
                     if (!probe_only) {
                         d->view = vkr_tex_view3(x, rt.has_view ? &rt.view : NULL, 0, b->view_type);
-                        uses[(*nuse)++] = (tex_use){x};
+                        uses[(*nuse)++] = (tex_use){x, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     }
                 } else if (h) VKR_RED_ONCE("texture ID %d (stage %d slot %d) is not registered: a black stand-in is bound", tid, st, slot);
                 if (!probe_only) {
                     if (!d->view) { if (!g_dummy_ready) leave = 1; d->view = dummy_view(cb, b->view_type); if (!d->view) return -1; }
-                    VkSampler smp = slot < NVN_SEPTEX_SLOT0 ? vkr_sampler_at(q->samp_base + sid) : VK_NULL_HANDLE;
+                    VkSampler smp = slot < NVN_SEPTEX_SLOT0 || b->samp >= 0 ? vkr_sampler_at(q->samp_base + sid) : VK_NULL_HANDLE;
                     d->samp = smp ? smp : vkr_default_sampler();
                 } else if (!x && !g_dummy_ready) leave = 1;
+                break;
+            }
+            case VKR_BIND_SAMP: {   // a separate sampler (nvnCommandBufferBindSeparateSampler: the handle is the sampler ID << 20)
+                if (b->type != VK_DESCRIPTOR_TYPE_SAMPLER) { VKR_RED_ONCE("a separate sampler of descriptor type %d is not bound", b->type); return -1; }
+                uint64_t h = b->reg >= 0 && b->reg < SAMP_SLOTS ? q->samp[st][b->reg] : 0;
+                VkSampler smp = h ? vkr_sampler_at(q->samp_base + (int)(h >> 20 & 0xfff)) : VK_NULL_HANDLE;
+                if (h && !smp) VKR_RED_ONCE("separate sampler ID %d (stage %d slot %d) is not registered: a default sampler", (int)(h >> 20 & 0xfff), st, b->reg);
+                d->samp = smp ? smp : vkr_default_sampler();
+                break;
+            }
+            case VKR_BIND_SBUF: {   // a storage buffer slot (nvnCommandBufferBindStorageBuffer)
+                if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { VKR_RED_ONCE("a storage buffer of descriptor type %d is not bound", b->type); return -1; }
+                range_t r = b->reg >= 0 && b->reg < SSBO_SLOTS ? q->ssbo[st][b->reg] : (range_t){0, 0};
+                if (b->reg < 0) VKR_RED_ONCE("shader %s: a storage buffer in no slot (its address is not in the stage's c0 table): zeros are bound", s->key);
+                void *buf; uint64_t off;
+                VkDeviceSize al = g_vk.props.limits.minStorageBufferOffsetAlignment ? g_vk.props.limits.minStorageBufferOffsetAlignment : 1;
+                if (r.addr && r.size && mtl_addr(r.addr, r.size, &buf, &off) && !(off % al)) {
+                    d->buf = (VkBuffer)buf; d->off = off; d->range = r.size < g_vk.props.limits.maxStorageBufferRange ? r.size : g_vk.props.limits.maxStorageBufferRange;
+                    if (b->rw && !probe_only) vkr_pool_note_gpu_write(r.addr, d->range);   // the copy backing copies it back at completion
+                } else {
+                    if (r.addr && r.size && mtl_addr(r.addr, r.size, &buf, &off)) VKR_RED_ONCE("a storage buffer at %#llx is not aligned to the device's %llu bytes (minStorageBufferOffsetAlignment): zeros are bound", (unsigned long long)r.addr, (unsigned long long)al);
+                    else if (r.addr) VKR_RED_ONCE("storage buffer %#llx (stage %d slot %d) is in no memory pool: zeros are bound", (unsigned long long)r.addr, st, b->reg);
+                    d->buf = g_zero.buf; d->off = 0; d->range = 65536;   // writes to it are lost (the zero buffer is the replay's own)
+                }
+                break;
+            }
+            case VKR_BIND_IMG: {   // an image slot (nvnCommandBufferBindImage: the handle is the image ID, registered in the texture pool by RegisterImage)
+                if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { VKR_RED_ONCE("shader %s: an image of descriptor type %d (buffer images) is not bound yet", s->key, b->type); return -1; }
+                uint64_t h = b->reg >= 0 && b->reg < IMG_SLOTS ? q->img[st][b->reg] : 0;
+                vkr_reg_tex rt; vkr_tex *x = h && vkr_reg_tex_get(q->tex_base + (int)(h & 0xfffff), &rt) ? vkr_tex_get(&rt.copy) : NULL;
+                if (!x) { VKR_RED_ONCE("image ID %d (stage %d slot %d) is not registered: the %s is skipped", (int)(h & 0xfffff), st, b->reg, st == VKR_CS ? "dispatch" : "draw"); return -1; }
+                if (x->cpu_dirty || x->layout != VK_IMAGE_LAYOUT_GENERAL) leave = 1;
+                if (!probe_only) {
+                    d->view = vkr_tex_view3(x, rt.has_view ? &rt.view : NULL, 2, b->view_type);
+                    if (!d->view) { VKR_RED_ONCE("image ID %d has no storage view (was it made with NVN_TEXTURE_FLAGS_IMAGE?): skipped", (int)(h & 0xfffff)); return -1; }
+                    d->layout = VK_IMAGE_LAYOUT_GENERAL;
+                    uses[(*nuse)++] = (tex_use){x, VK_IMAGE_LAYOUT_GENERAL};
+                    if (b->rw) x->gpu_written = 1;
+                }
                 break;
             }
             default:
@@ -463,7 +568,7 @@ static VkDescriptorSet stage_set(int st, const vkr_prog *pg, dslot *sl, int n) {
         if (b->kind == VKR_BIND_SAMP_TEX) continue;
         w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, (uint32_t)b->binding, 0, 1, b->type, NULL, NULL, NULL};
         if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { bi[i] = (VkDescriptorBufferInfo){sl[i].buf, sl[i].off, sl[i].range}; w[nw].pBufferInfo = &bi[i]; }
-        else { ii[i] = (VkDescriptorImageInfo){sl[i].samp, sl[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; w[nw].pImageInfo = &ii[i]; }
+        else { ii[i] = (VkDescriptorImageInfo){sl[i].samp, sl[i].view, sl[i].layout ? sl[i].layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; w[nw].pImageInfo = &ii[i]; }
         nw++;
     }
     vkUpdateDescriptorSets(g_vk.dev, nw, w, 0, NULL);
@@ -474,12 +579,15 @@ static VkDescriptorSet stage_set(int st, const vkr_prog *pg, dslot *sl, int n) {
 }
 
 // ---------- draws ----------
-typedef struct { int prim, indexed, itype; uint32_t count, first, instances, base_instance; int32_t base_vertex; uint64_t ibuf, ind; } draw_args;
+// ind: an indirect draw's record; cnt: an indirect-count multi-draw's count (a u32 the GPU reads), with up to maxd records stride bytes apart from ind
+typedef struct { int prim, indexed, itype; uint32_t count, first, instances, base_instance; int32_t base_vertex; uint64_t ibuf, ind, cnt; uint32_t maxd, stride; } draw_args;
 static void draw(const draw_args *a) {
+    if (cur()->rc_skip) return;
     qstate *q = cur();
     if (!q->prog) { VKR_RED_ONCE("a draw with no program bound: skipped"); return; }
     vkr_prog *pg = vkr_prog_get(q->prog);
     if (!pg) return;   // red line at the program's first use
+    if (!pg->sh[0]) { VKR_RED_ONCE("a draw with a compute program bound to the graphics stages: skipped"); return; }
     if (a->prim < 0 || a->prim > 14) { VKR_RED_ONCE("draw primitive %d: skipped", a->prim); return; }
     if (a->prim == 0xe) { VKR_RED_ONCE("patch draws (tessellation) are not replayed yet: skipped"); return; }
     if (q->color.alpha_func != 8) VKR_RED_ONCE("the alpha test (function %d) is not replayed yet (a specialization constant per compare function, docs/reference/shaders.md)", q->color.alpha_func);
@@ -502,8 +610,8 @@ static void draw(const draw_args *a) {
     for (int i = 0; i < nuse; i++) {
         vkr_tex *x = uses[i].x;
         for (int c = 0; c < q->rt_n; c++) if (q->has_col[c] && q->col[c].serial == x->serial) VKR_RED_ONCE("a texture is sampled while it is a render target of the same pass (a feedback loop): undefined on Vulkan");
-        if (x->cpu_dirty || x->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) { if (R.open) pass_end_raw(); barrier_if_needed(cb); }
-        if (!R.open) vkr_tex_use(cb, x, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); else vkr_sub_hold_tex(x);
+        if (x->cpu_dirty || x->layout != uses[i].layout) { if (R.open) pass_end_raw(); barrier_if_needed(cb); }
+        if (!R.open) vkr_tex_use(cb, x, uses[i].layout); else vkr_sub_hold_tex(x);
     }
     pass_begin();
     // the pipeline
@@ -533,7 +641,7 @@ static void draw(const draw_args *a) {
     k.depth_clamp = q->depth_clamp != 0;
     k.depth_gl = !g_depth_zero;
     k.depth_dcc = g_vk.dcc && g_dcc_use;
-    if (k.depth_gl && !k.depth_dcc && !pg->sh[0]->depth_spec) VKR_RED_ONCE("NVN's GL depth mode with neither depth clip control nor the shader's DMSH_VK_SPEC_DEPTH_GL constant: depth is taken as [0, 1]");
+    if (k.depth_gl && !k.depth_dcc && !pg->sh[pg->sh[2] ? 2 : 0]->depth_spec) VKR_RED_ONCE("NVN's GL depth mode with neither depth clip control nor the shader's DMSH_VK_SPEC_DEPTH_GL constant: depth is taken as [0, 1]");
     k.alpha_to_coverage = q->ms.a2c != 0;
     VkPrimitiveTopology topo = (VkPrimitiveTopology)k_topo[a->prim];
     int special = k_topo[a->prim] == 0xff;   // quads, quad strips, line loops: drawn through an index list
@@ -589,16 +697,24 @@ static void draw(const draw_args *a) {
         vkCmdBindVertexBuffers2(cb, (uint32_t)b, 1, &buf, &off, &size, &stride);
     }
     uint32_t inst = a->instances ? a->instances : 1;
+    occ_begin(cb);
     if (a->ind) {
         void *ib; uint64_t io;
         if (special) { VKR_RED_ONCE("indirect draws of quads and line loops are not replayed yet"); return; }
-        if (!mtl_addr(a->ind, a->indexed ? 20 : 16, &ib, &io)) { VKR_RED_ONCE("an indirect draw's arguments at %#llx are in no memory pool", (unsigned long long)a->ind); return; }
+        uint32_t rec = a->indexed ? 20 : 16, nmax = a->cnt ? a->maxd : 1, stride = a->cnt && a->stride ? a->stride : rec;
+        if (!mtl_addr(a->ind, (uint64_t)stride * (nmax - 1) + rec, &ib, &io)) { VKR_RED_ONCE("an indirect draw's arguments at %#llx are in no memory pool", (unsigned long long)a->ind); return; }
+        if (io & 3) { VKR_RED_ONCE("an indirect draw's arguments at %#llx are not 4-byte aligned: skipped", (unsigned long long)a->ind); return; }
+        void *cbuf = NULL; uint64_t co = 0;
+        if (a->cnt && (!mtl_addr(a->cnt, 4, &cbuf, &co) || (co & 3))) { VKR_RED_ONCE("a multi-draw's count at %#llx is in no memory pool (or not 4-byte aligned): skipped", (unsigned long long)a->cnt); return; }
         if (a->indexed) {
             void *xb; uint64_t xo;
+            if (a->itype == 0 && !g_vk.u8) { VKR_RED_ONCE("8-bit indices without VK_KHR_index_type_uint8: skipped"); return; }
             if (!mtl_addr(a->ibuf, MTL_LEN_UNKNOWN, &xb, &xo)) { VKR_RED_ONCE("an index buffer at %#llx is in no memory pool", (unsigned long long)a->ibuf); return; }
             vkCmdBindIndexBuffer(cb, (VkBuffer)xb, xo, a->itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : a->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexedIndirect(cb, (VkBuffer)ib, io, 1, 20);
-        } else vkCmdDrawIndirect(cb, (VkBuffer)ib, io, 1, 16);
+            if (a->cnt) vkCmdDrawIndexedIndirectCount(cb, (VkBuffer)ib, io, (VkBuffer)cbuf, co, nmax, stride);
+            else vkCmdDrawIndexedIndirect(cb, (VkBuffer)ib, io, 1, rec);
+        } else if (a->cnt) vkCmdDrawIndirectCount(cb, (VkBuffer)ib, io, (VkBuffer)cbuf, co, nmax, stride);
+        else vkCmdDrawIndirect(cb, (VkBuffer)ib, io, 1, rec);
         return;
     }
     if (special) {   // an index list in scratch memory: quads as two triangles each, quad strips the same way, a line loop closed by its first vertex
@@ -819,7 +935,6 @@ static void bind_handles(uint32_t op, const void *a) {
         uint64_t *dst = op == OP_BIND_SAMP ? &q->samp[b->stage][b->first + i] : op == OP_BIND_IMG ? &q->img[b->stage][b->first + i] : &q->tex[b->stage][b->first + i];
         *dst = h[i];
     }
-    if (op == OP_BIND_IMG) VKR_RED_ONCE("image (storage texture) binds are kept but not bound yet");
 }
 static void bind_buf(uint32_t op, const void *a) {
     qstate *q = cur();
@@ -827,6 +942,67 @@ static void bind_buf(uint32_t op, const void *a) {
     if (b->stage < 0 || b->stage >= NSTAGE || b->index < 0) return;
     if (op == OP_BIND_SSBO) { if (b->index < SSBO_SLOTS) q->ssbo[b->stage][b->index] = (range_t){b->addr, b->size}; return; }
     if (b->index < UBO_SLOTS) q->ubo[b->stage][b->index] = (range_t){b->addr, b->size};
+}
+
+// ---------- compute ----------
+// DispatchCompute / DispatchComputeIndirect with the bound compute program, outside any render pass. Later commands see its writes through the conservative barrier
+// (R.need_barrier), as after a transfer
+static void dispatch(const p_dispatch *d) {
+    qstate *q = cur();
+    if (!q->cprog) { VKR_RED_ONCE("a dispatch with no compute program bound: skipped"); return; }
+    vkr_prog *pg = vkr_prog_get(q->cprog);
+    if (!pg) return;
+    const vkr_shader *s = pg->sh[VKR_CS];
+    if (!s) { VKR_RED_ONCE("a dispatch whose program has no compute shader: skipped"); return; }
+    if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return;
+    if (!zero_ready()) return;
+    vkr_exec_end_pass();
+    VkCommandBuffer cb = vkr_cb();
+    barrier_if_needed(cb);
+    if (s->nb > 64) { VKR_RED_ONCE("a shader with %d bindings (more than 64): skipped", s->nb); return; }
+    dslot *sl = calloc((size_t)s->nb + 1, sizeof *sl); tex_use uses[64]; int nuse = 0;
+    if (stage_slots(VKR_CS, s, sl, uses, &nuse, cb, 0) < 0) { free(sl); return; }
+    for (int i = 0; i < nuse; i++) vkr_tex_use(cb, uses[i].x, uses[i].layout);
+    VkPipeline pipe = vkr_pipe_compute(pg);
+    if (!pipe) { free(sl); return; }
+    if (pipe != R.cpipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); R.cpipe = pipe; }
+    if (s->nb) {
+        VkDescriptorSet ds = stage_set(VKR_CS, pg, sl, s->nb); int set = vkr_prog_set_of(pg, VKR_CS);
+        if (ds && set >= 0) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pg->layout, (uint32_t)set, 1, &ds, 0, NULL);
+    }
+    free(sl);
+    if (d->ind) {
+        void *ib; uint64_t io;
+        if (!mtl_addr(d->ind, 12, &ib, &io) || (io & 3)) { VKR_RED_ONCE("an indirect dispatch's group counts at %#llx are in no memory pool (or not 4-byte aligned): skipped", (unsigned long long)d->ind); return; }
+        vkCmdDispatchIndirect(cb, (VkBuffer)ib, io);
+    } else vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+    R.need_barrier = 1;
+}
+
+// ---------- indirect-count multi-draws ----------
+// A small MultiDraw*IndirectCount is recorded as one draw record per possible draw (hle_nvn.c: draw i of max, drawn only while i < the count the GPU reads). The records of one
+// call follow each other: from the first (index 0) this joins the run into one vkCmdDraw*IndirectCount of max records, and moves the walk to the run's last record.
+// 0 = nothing to draw (a record met out of its run, or no drawIndirectCount on the device)
+static int mdi_join(const uint8_t **pp, op_hdr *hh, draw_args *da) {
+    if (!g_vk.draw_indirect_count) { VKR_RED_ONCE("indirect-count multi-draws without the drawIndirectCount feature: not drawn"); return 0; }
+    const uint8_t *p = *pp; int idx = hh->op == OP_DRAW_IDX;
+    int32_t i0 = idx ? draw_idx_rec(p + 8, hh->size, &(p_draw_idx){0})->mdi_i : draw_rec(p + 8, hh->size, &(p_draw){0})->mdi_i;
+    if (i0 != 0) { VKR_RED_ONCE("an indirect-count multi-draw record (draw %d) out of its run: not drawn", i0); return 0; }
+    uint32_t n = 1; int64_t stride = 0;
+    for (;;) {
+        const uint8_t *q = p + hh->size; op_hdr h2; memcpy(&h2, q, sizeof h2);
+        if (h2.op != hh->op || !h2.size) break;
+        uint64_t ind, cnt, ibuf = 0; int32_t i, prim, itype = 0;
+        if (idx) { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(q + 8, h2.size, &t); ind = d->ind; cnt = d->mdi_cnt; i = d->mdi_i; prim = d->prim; ibuf = d->ibuf; itype = d->itype; }
+        else { p_draw t; const p_draw *d = draw_rec(q + 8, h2.size, &t); ind = d->ind; cnt = d->mdi_cnt; i = d->mdi_i; prim = d->prim; }
+        if (cnt != da->cnt || i != (int32_t)n || prim != da->prim || (idx && (ibuf != da->ibuf || itype != da->itype))) break;
+        int64_t st = (int64_t)(ind - da->ind) / (int64_t)n;
+        if (st <= 0 || st > 0xffffffffll || ind != da->ind + (uint64_t)st * n || (n > 1 && st != stride)) break;
+        stride = st; n++; p = q; *hh = h2;
+    }
+    da->maxd = n; da->stride = (uint32_t)stride;
+    *pp = p;
+    return 1;
 }
 
 // ---------- the record walk ----------
@@ -845,9 +1021,13 @@ void mtl_exec(const uint8_t *p) {
             case OP_CALL: { uint64_t t; memcpy(&t, a, 8); mtl_exec((const uint8_t *)(uintptr_t)t); break; }
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
                 vkr_sub_post_event(val, m, v); break; }
-            case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); mtl_sub_counter(ad, (uint32_t)t); break; }
-            case OP_REPORT_VALUE: { const p_report_value *rv = a; mtl_sub_report_value(rv->addr, rv->value); break; }
-            case OP_RESET_COUNTER: VKR_RED_ONCE("ResetCounter: occlusion and statistics counters are not replayed yet (timestamps only)"); break;
+            case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
+                if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occ_end(); cur()->occ_on = 1; rc_note(ad, 0, 0); vkr_sub_post_query(VKR_Q_REPORT, VK_NULL_HANDLE, 0, ad); }
+                else { rc_note(ad, t == NVN_COUNTER_TYPE_TIMESTAMP || t == 0x10 ? 1 : -1, 0); mtl_sub_counter(ad, (uint32_t)t); }
+                break; }
+            case OP_REPORT_VALUE: { const p_report_value *rv = a; rc_note(rv->addr, 1, rv->value); mtl_sub_report_value(rv->addr, rv->value); break; }
+            case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); counter_reset((uint32_t)t); break; }
+            case OP_RENDER_COND: render_cond(a); break;
             case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = vkr_fence_next(); s->fenced = 1; break; }   // the fence this submission commits with
             case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vkr_copy_buffer(s_, d, n); break; }
             case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); update_buffer(d, n, (const uint8_t *)a + 16); break; }
@@ -880,7 +1060,11 @@ void mtl_exec(const uint8_t *p) {
                     if (b->which == 0) q->st_cmp[f] = (uint32_t)b->value_mask; else if (b->which == 1) q->st_wm[f] = (uint32_t)b->mask; else q->st_ref[f] = (uint32_t)b->ref;
                 }
                 R.dirty |= D_DS; break; }
-            case OP_BIND_PROGRAM: { const p_bind_program *b = a; q->prog = b->prog; break; }
+            case OP_BIND_PROGRAM: { const p_bind_program *b = a;   // stage bit 0x20: the compute program, kept beside the graphics one (nvn_mtl.m state_bind_program)
+                if (b->stages & 0x20) q->cprog = b->prog;
+                if (b->stages & 0x1f) q->prog = b->prog;
+                break; }
+            case OP_DISPATCH: dispatch(a); break;
             case OP_BIND_STATE: bind_state(a); break;
             case OP_BIND_VATTR: { const p_bind_vattr *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) if (b->first + i >= 0) q->vattr[b->first + i] = b->st[i]; break; }
             case OP_BIND_VSTREAM: { const p_bind_vstream *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) if (b->first + i >= 0) q->vstream[b->first + i] = b->st[i]; break; }
@@ -891,12 +1075,16 @@ void mtl_exec(const uint8_t *p) {
             case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: bind_handles(h.op, a); break;
             case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: { int tex = h.op == OP_SET_TEX_POOL, base = nvn_dpool_base(((const p_set_pool *)a)->pool, tex); if (tex) q->tex_base = base; else q->samp_base = base; break; }
             case OP_DRAW: { p_draw t; const p_draw *d = draw_rec(a, h.size, &t);
-                if (d->mdi_cnt) { VKR_RED_ONCE("indirect-count multi-draws are not replayed yet"); break; }
-                draw_args da = {d->prim, 0, 0, (uint32_t)d->count, (uint32_t)d->first, (uint32_t)d->instances, (uint32_t)d->base_instance, 0, 0, d->ind};
+                draw_args da = {d->prim, 0, 0, (uint32_t)d->count, (uint32_t)d->first, (uint32_t)d->instances, (uint32_t)d->base_instance, 0, 0, d->ind, d->mdi_cnt, 1, 0};
+                if (d->mdi_cnt && !mdi_join(&p, &h, &da)) break;
                 draw(&da); break; }
             case OP_DRAW_IDX: { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t);
-                if (d->mdi_cnt) { VKR_RED_ONCE("indirect-count multi-draws are not replayed yet"); break; }
-                draw_args da = {d->prim, 1, d->itype, (uint32_t)d->count, 0, (uint32_t)d->instances, (uint32_t)d->base_instance, d->base_vertex, d->ibuf, d->ind};
+                draw_args da = {d->prim, 1, d->itype, (uint32_t)d->count, 0, (uint32_t)d->instances, (uint32_t)d->base_instance, d->base_vertex, d->ibuf, d->ind, d->mdi_cnt, 1, 0};
+                if (d->mdi_cnt && !mdi_join(&p, &h, &da)) break;
+                draw(&da); break; }
+            case OP_MULTI_DRAW: { const p_multi_draw *m = a;   // a large indirect-count multi-draw, recorded as one range (hle_nvn.c MDI_INLINE)
+                if (m->max <= 0 || m->stride <= 0 || m->stride > 0xffffffffll) break;
+                draw_args da = {m->prim, m->itype >= 0, m->itype >= 0 ? m->itype : 0, 0, 0, 1, 0, 0, m->ibuf, m->ind, m->cnt, (uint32_t)m->max, (uint32_t)m->stride};
                 draw(&da); break; }
             case OP_WAIT_EVENT: case OP_WAIT_SYNC: VKR_RED_ONCE("op %u reached the replay: the queue (nvn_queue.inc) handles waits before replay", h.op); break;
             default:

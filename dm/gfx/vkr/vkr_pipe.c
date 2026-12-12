@@ -6,6 +6,9 @@
 #include "../nvn/dmsh_vk_abi.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
 
 typedef struct pipe_node { vkr_pipe_key k; VkPipeline p; struct pipe_node *next; } pipe_node;
 static pipe_node *g_pipes[1024];
@@ -24,6 +27,87 @@ static const VkDynamicState k_dyn[] = {
 };
 static const VkPrimitiveTopology k_class_topo[4] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
 
+// ---------- the pipeline cache on disk ----------
+// One VkPipelineCache for every pipeline, read at the first pipeline and written by mtl_arch_save (the host calls it when the game goes to the background and at quit), so
+// pipelines a run built are not compiled again at the next. Its folder is the one the Metal replay keeps its pipeline archive in (nvn_mtl.m pso4_init_once): DM_PSO_ARCHIVE
+// (off: no cache), else pso_archive/ beside the per-device list pso_user.tsv (DM_PSO_USER, else the parent of DM_SAVE). The file is vk-<vendor>-<device>.cache, written whole
+// to a temporary name and renamed into place; one whose header names another device, driver build (pipelineCacheUUID) or format is not given to the driver.
+static VkPipelineCache g_cache; static int g_cache_tried; static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;   // the cache's making and its writes
+static char g_cache_path[1200];
+static size_t g_cache_loaded; static _Atomic uint64_t g_cache_new, g_cache_saved_bytes;
+static int cache_dir(char *out, size_t n) {
+    const char *e = getenv("DM_PSO_ARCHIVE"), *u = getenv("DM_PSO_USER"), *save = getenv("DM_SAVE");
+    if (e && !strcmp(e, "off")) return 0;
+    if (e && *e) { snprintf(out, n, "%s", e); return 1; }
+    char base[1024];
+    if (u && *u) snprintf(base, sizeof base, "%s", u);
+    else if (save && *save) snprintf(base, sizeof base, "%s", save);
+    else return 0;
+    char *slash = strrchr(base, '/');   // the parent of pso_user.tsv (or of the save folder, where pso_user.tsv goes)
+    if (slash) *slash = 0; else snprintf(base, sizeof base, ".");
+    snprintf(out, n, "%s/pso_archive", base);
+    return 1;
+}
+static int header_ok(const uint8_t *d, size_t n) {
+    if (n < 32) return 0;
+    uint32_t hs, ver, ven, dev; memcpy(&hs, d, 4); memcpy(&ver, d + 4, 4); memcpy(&ven, d + 8, 4); memcpy(&dev, d + 12, 4);
+    return hs >= 32 && ver == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && ven == g_vk.props.vendorID && dev == g_vk.props.deviceID && !memcmp(d + 16, g_vk.props.pipelineCacheUUID, VK_UUID_SIZE);
+}
+static VkPipelineCache cache_make(void);
+static VkPipelineCache cache_get(void) {
+    if (g_cache_tried) return g_cache;
+    pthread_mutex_lock(&g_cache_mu);
+    VkPipelineCache c = g_cache_tried ? g_cache : cache_make();
+    g_cache_tried = 1;
+    pthread_mutex_unlock(&g_cache_mu);
+    return c;
+}
+static VkPipelineCache cache_make(void) {
+    char dir[1024]; void *data = NULL; size_t n = 0;
+    if (cache_dir(dir, sizeof dir)) {
+        snprintf(g_cache_path, sizeof g_cache_path, "%s/vk-%04x-%08x.cache", dir, g_vk.props.vendorID, g_vk.props.deviceID);
+        FILE *f = fopen(g_cache_path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+            if (len > 0 && len < (256l << 20) && (data = malloc((size_t)len)) && fread(data, 1, (size_t)len, f) == (size_t)len) n = (size_t)len;
+            fclose(f);
+            if (n && !header_ok(data, n)) { VKR_LOG("[vk] pipeline cache %s is of another device or driver build: not read (it is replaced at the next save)", g_cache_path); n = 0; }
+        }
+    }
+    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, n, n ? data : NULL};
+    VkResult r = vkCreatePipelineCache(g_vk.dev, &ci, NULL, &g_cache);
+    if (r && n) { ci.initialDataSize = 0; ci.pInitialData = NULL; n = 0; r = vkCreatePipelineCache(g_vk.dev, &ci, NULL, &g_cache); }   // the driver refused the data: an empty cache
+    free(data);
+    if (r) { VKR_LOG("[RED] [vk] vkCreatePipelineCache: %d (pipelines are not cached)", r); g_cache = VK_NULL_HANDLE; return g_cache; }
+    g_cache_loaded = n;
+    VKR_LOG("[vk] pipeline cache: %s (%zu bytes read)", g_cache_path[0] ? g_cache_path : "in memory only (no DM_PSO_ARCHIVE, DM_PSO_USER or DM_SAVE)", n);
+    return g_cache;
+}
+// The cache written to its file when pipelines were added since the last write. wait_ms: no waiting is needed (the write is synchronous); ending: the process ends next
+void mtl_arch_save(int wait_ms, int ending) {
+    (void)wait_ms; (void)ending;
+    pthread_mutex_lock(&g_cache_mu);
+    if (!g_cache || !g_cache_path[0] || !atomic_load(&g_cache_new)) { pthread_mutex_unlock(&g_cache_mu); return; }
+    uint64_t added = atomic_exchange(&g_cache_new, 0);
+    size_t n = 0;
+    void *d = NULL;
+    if (vkGetPipelineCacheData(g_vk.dev, g_cache, &n, NULL) || !n || !(d = malloc(n)) || vkGetPipelineCacheData(g_vk.dev, g_cache, &n, d)) {
+        free(d); atomic_fetch_add(&g_cache_new, added); pthread_mutex_unlock(&g_cache_mu); return;
+    }
+    char dir[1024]; snprintf(dir, sizeof dir, "%s", g_cache_path);
+    char *slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(dir, 0755); }
+    char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", g_cache_path);
+    FILE *f = fopen(tmp, "wb"); int ok = f && fwrite(d, 1, n, f) == n;
+    if (f && fclose(f)) ok = 0;
+    if (ok && rename(tmp, g_cache_path)) ok = 0;
+    if (!ok) { unlink(tmp); VKR_LOG("[RED] [vk] pipeline cache %s could not be written: %s", g_cache_path, strerror(errno)); atomic_fetch_add(&g_cache_new, added); }
+    else { atomic_store(&g_cache_saved_bytes, n); VKR_LOG("[vk] pipeline cache %s written: %zu bytes (%llu pipelines new)", g_cache_path, n, (unsigned long long)added); }
+    free(d);
+    pthread_mutex_unlock(&g_cache_mu);
+}
+// Tests: bytes read at the start, bytes of the last write, pipelines made since the last write
+void vkr_test_pipe_cache(uint64_t *loaded, uint64_t *saved, uint64_t *unsaved) { *loaded = g_cache_loaded; *saved = atomic_load(&g_cache_saved_bytes); *unsaved = atomic_load(&g_cache_new); }
+
 VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *prog) {
     uint64_t h = hash_key(k);
     pipe_node **b = &g_pipes[h % 1024];
@@ -34,8 +118,8 @@ VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *prog) {
     VkSpecializationInfo spec = {1, &me, sizeof depth_gl, &depth_gl};
     for (int s = 0; s < VKR_STAGES; s++) {
         vkr_shader *sh = prog->sh[s]; if (!sh) continue;
-        // the GL depth rewrite goes to the last stage before the rasterizer (the vertex stage here: geometry and tessellation are not replayed yet)
-        int want_spec = k->depth_gl && !k->depth_dcc && s == 0 && sh->depth_spec;
+        // the GL depth rewrite goes to the last stage before the rasterizer (geometry when there is one, else vertex: tessellation is not replayed yet)
+        int want_spec = k->depth_gl && !k->depth_dcc && s == (prog->sh[2] ? 2 : 0) && sh->depth_spec;
         st[nst++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, sh->vk_stage, sh->mod, "main", want_spec ? &spec : NULL};
     }
     VkVertexInputBindingDescription vb[16]; uint32_t nvb = 0;
@@ -64,8 +148,23 @@ VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *prog) {
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, k->ncolor, k->color, k->depth, k->stencil};
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st, &vi, &ia, NULL, &vp, &rs, &ms, &ds, &cb, &dy, prog->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p);
+    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, cache_get(), 1, &ci, NULL, &p);
+    if (!r) atomic_fetch_add(&g_cache_new, 1);
     if (r) { VKR_LOG("[RED] [vk] program %llu: vkCreateGraphicsPipelines %d", (unsigned long long)k->prog, r); p = VK_NULL_HANDLE; }
     pipe_node *n = calloc(1, sizeof *n); n->k = *k; n->p = p; n->next = *b; *b = n;
     return p;
+}
+
+// A compute program has one pipeline (no state of the draw goes into it)
+VkPipeline vkr_pipe_compute(vkr_prog *p) {
+    if (p->cpipe || p->cpipe_tried) return p->cpipe;
+    p->cpipe_tried = 1;
+    const vkr_shader *sh = p->sh[VKR_CS];
+    if (!sh) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, sh->mod, "main", NULL}, p->layout, VK_NULL_HANDLE, -1};
+    VkResult r = vkCreateComputePipelines(g_vk.dev, cache_get(), 1, &ci, NULL, &p->cpipe);
+    if (r) { VKR_LOG("[RED] [vk] program %llu: vkCreateComputePipelines %d", (unsigned long long)p->serial, r); p->cpipe = VK_NULL_HANDLE; }
+    else atomic_fetch_add(&g_cache_new, 1);
+    return p->cpipe;
 }

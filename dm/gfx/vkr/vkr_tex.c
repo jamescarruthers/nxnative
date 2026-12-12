@@ -224,7 +224,8 @@ static VkComponentSwizzle nvn_swz(unsigned s, const VkComponentMapping *base) {
         default: return base->a == VK_COMPONENT_SWIZZLE_IDENTITY ? VK_COMPONENT_SWIZZLE_A : base->a;
     }
 }
-// attach: a render-target view (one level, identity mapping); else a view for sampling
+// attach: 1 a render-target view (one level, identity mapping); 2 a storage image view (one level, identity mapping, the view type the shader declares, an sRGB format as its
+// UNORM twin, which storage needs); 0 a view for sampling
 VkImageView vkr_tex_view2(vkr_tex *x, const view_t *v, int attach) { return vkr_tex_view3(x, v, attach, -1); }
 VkImageView vkr_tex_view3(vkr_tex *x, const view_t *v, int attach, int want) {
     pthread_mutex_lock(&g_tex_mu);
@@ -239,7 +240,9 @@ VkImageView vkr_tex_view3(vkr_tex *x, const view_t *v, int attach, int want) {
     if (d->target == NVN_TEXTURE_TARGET_CUBEMAP) total_layers = 6;
     uint32_t base_layer = v && v->set_layers ? v->min_layer : 0, nlayers = v && v->set_layers && v->nlayers ? v->nlayers : total_layers - base_layer;
     if (v && v->set_format && v->format != d->format) VKR_RED_ONCE("a texture view with another format (%#x on %#x) uses the texture's format", v->format, d->format);
-    if (attach) nlevels = 1;
+    int storage = attach == 2;
+    if (storage) attach = 0;
+    if (attach || storage) nlevels = 1;
     VkImageViewType vt;
     switch (target) {
         case NVN_TEXTURE_TARGET_1D: vt = VK_IMAGE_VIEW_TYPE_1D; break;
@@ -266,7 +269,7 @@ VkImageView vkr_tex_view3(vkr_tex *x, const view_t *v, int attach, int want) {
         vt = (VkImageViewType)want;
     }
     VkComponentMapping m = {0};
-    if (!attach) {
+    if (!attach && !storage) {
         VkComponentMapping base = vkr_fmt_mapping(d->format, x->fmt);
         m = base;
         if (x->t.set_swz) { m.r = nvn_swz(x->t.swz & 7, &base); m.g = nvn_swz(x->t.swz >> 3 & 7, &base); m.b = nvn_swz(x->t.swz >> 6 & 7, &base); m.a = nvn_swz(x->t.swz >> 9 & 7, &base); }
@@ -274,11 +277,13 @@ VkImageView vkr_tex_view3(vkr_tex *x, const view_t *v, int attach, int want) {
     }
     VkImageAspectFlags asp = x->aspect;
     if (!attach && asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) asp = (x->t.stencil || (v && v->set_dsmode && v->dsmode == 1)) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, x->img, vt, x->fmt, m, {asp, base_level, nlevels, base_layer, nlayers}};
+    VkFormat vf = x->fmt;
+    if (storage) vf = vf == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : vf == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : vf == VK_FORMAT_A8B8G8R8_SRGB_PACK32 ? VK_FORMAT_A8B8G8R8_UNORM_PACK32 : vf;
+    VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, x->img, vt, vf, m, {asp, base_level, nlevels, base_layer, nlayers}};
     VkImageView iv = VK_NULL_HANDLE;
     VkResult r = vkCreateImageView(g_vk.dev, &ci, NULL, &iv);
     if (r) VKR_LOG("[RED] [vk] texture %llu: vkCreateImageView %d (target %d levels %u+%u layers %u+%u)", (unsigned long long)x->serial, r, target, base_level, nlevels, base_layer, nlayers);
-    else { view_node *w = calloc(1, sizeof *w); w->v = key; w->has = v != NULL; w->attach = attach; w->vtype = want; w->iv = iv; w->next = n->views; n->views = w; }
+    else { view_node *w = calloc(1, sizeof *w); w->v = key; w->has = v != NULL; w->attach = storage ? 2 : attach; w->vtype = want; w->iv = iv; w->next = n->views; n->views = w; }
     pthread_mutex_unlock(&g_tex_mu);
     return iv;
 }
@@ -307,7 +312,7 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     }
     pthread_mutex_unlock(&g_reg_mu);
 }
-void mtl_reg_image(int id, const tex_t *t, const view_t *v) { VKR_PARTIAL("mtl_reg_image", "registered like a texture; image (storage) binds are not bound yet"); mtl_reg_tex(id, t, v); }
+void mtl_reg_image(int id, const tex_t *t, const view_t *v) { mtl_reg_tex(id, t, v); }   // images share the texture pool's slots; a storage bind takes its own view (vkr_tex_view3, 2)
 void mtl_reg_tex_gone(int id) { (void)id; VKR_NOOP("mtl_reg_tex_gone", "capture replay only (nvn_replay.m)"); }
 int vkr_reg_tex_get(int slot, vkr_reg_tex *out) {
     pthread_mutex_lock(&g_reg_mu);
