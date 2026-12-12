@@ -106,6 +106,23 @@ To enroll a cut for any game's own module:
 - **Check:** `test_x18_sysreg.py` checks that no block names `x18`, and runs each block on a thread slot area with unicorn (optional); it fails without the fix.
 - **Found on:** [The Hinokami Chronicles 2](../../dm/games/0100AD80208A8000/README.md), update 1.70 with SDK 22.0.0 ([issue #2123](https://github.com/seedds/nxnative/issues/2123)). This build had one `mrs x18, tpidr_el0` at `main+0x23f5ec0`. The reporter played into a battle with their version of the fix. The shared fix still awaits a test on 1.70.
 
+### An Apple image on a Linux host
+
+- **Symptom:** the Linux or Android host stops while loading the modules, before the game starts: `FATAL <dir>/main.fixups.tsv: rewritten for Apple (no TARGET linux row): its stubs read tpidrro_el0; rewrite the modules with DM_TARGET=linux dm/tools/patch_nso.py`, or `… rewritten for target <t>, not linux; …` for another `TARGET` row. The other way round, the Apple host stops on a `linux` image with `… the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py`.
+- **Cause:** an `apple` image's stubs reach the thread slots from `tpidrro_el0`, which Linux keeps at 0, so its first slot access would fault; a `linux` image's stubs read `tpidr_el0`, the C library's thread pointer ([Targets](#targets)). Nothing else in the image tells them apart.
+- **Fix:** `read_layout` in `loader.c`, outside Apple builds, takes `# TARGET` (a word, not a number) as the first row and refuses any value but `linux`, and a table with no such row. The Apple loader is unchanged: its `# <key> <hex>` parse fails on the row and it stops. Rewrite the modules with `DM_TARGET=linux` (the NSP script and `regress.py` keep a cache per target).
+- **Check:** `test_rewrite_target.py` checks the row on both targets; `t_loader_linux` (`make -C dm/host/tests -f Makefile.linux GAME=<id> run`) loads a synthetic `linux` image (`linux_image.py`). No test feeds the Linux loader an Apple image.
+- **Found on:** the Android port (no game yet).
+
+### Thread slots in static TLS on Linux and Android
+
+- **Symptom:** `FATAL thread slot layout mismatch: K18 is not at tpidr_el0<offset>` when a guest thread starts, or a crash in the patch area at a stub's slot load; at boot the host logs `thread slots K18=… KTLS=… KTLR=… KGATE=… from tpidr_el0 (static TLS)`.
+- **Cause:** on Apple the slots are pthread keys at `tpidrro_el0` + 8 × key. Linux and Android have no such array: the C library owns `tpidr_el0`, and pthread key data is not at one fixed offset from it on every C library. The rewriter's `linux` stubs add one 64-bit offset from the key page to `tpidr_el0`, so each slot must sit at the same offset from it on every thread.
+- **Fix:** the four slots are `dm_slot`, an initial-exec `__thread` array in the executable (`linux/compat.c`, declared in `dm.h`); `pthread_getspecific` / `pthread_setspecific` on the keys `DM_SLOT_KEY_BASE` + 0…3 (numbers no C library hands out) reach it, other keys go to the C library. `create_keys` and `install_key_page` in `loader.c` write each slot's offset from `tpidr_el0` into the key page, and `dm_linux_tsd_check` checks it on every guest thread.
+- **Open:** a host loaded with `dlopen` (an Android app's native library) puts the array in a dlopen'ed library's TLS. Whether bionic gives an initial-exec block there one constant offset from `tpidr_el0` on every thread, or refuses the library, is what `dm/android/probes/tls_slot`'s `so_ie` verdict decides; it has run only on glibc under qemu-user (`make -C dm/android/probes host-check`: `exe_ie`, `so_ie` and `so_gd` yes), not on a phone.
+- **Check:** `t_loader_linux` runs a rewritten image's `x18`, `tpidr_el0`, `tpidrro_el0` and `svc` stubs on a thread.
+- **Found on:** the Android port (no game yet).
+
 ## Targets
 
 `DM_TARGET` picks the system `patch_nso.py` rewrites for: `apple` (unset or empty: the default, output unchanged) or `linux` (Linux and Android); any other value stops the rewrite with a `[RED]` line. The two differ in one word of each thread slot access, `nso_asm.MRS_TP`: patch code reads `tpidrro_el0` (the pthread TSD base; the key page holds key × 8) on `apple`, and `tpidr_el0` (the libc thread pointer, which glibc and bionic own; the key page holds each slot's static TLS offset from it) on `linux`. `emit_slot_addr` adds the key page word to the whole register, so any 64-bit offset works, negative ones too. Everything else is emitted the same: the guest's own `tpidr_el0` / `tpidrro_el0` accesses, its `x18` (Android reserves it), `svc`, the counter reads, the stack alignment rounding, exclusive ordering, spin waits and the 16 KB module layout.
@@ -588,6 +605,14 @@ To enroll a cut for any game's own module:
 - **Symptom:** SIGILL / trap on a system register read.
 - **Cause:** a newer SDK reads a register macOS traps (`CTR_EL0` in SDK 16's `FlushDataCache`).
 - **Fix:** rewrite to a constant (`patch_nso.py`, the `ctr` site kind).
+
+### Signal frames over the stubs' words below sp on Linux
+
+- **Symptom:** on a Linux or Android host, a guest thread's register comes back changed from a rewriter stub, now and then: a wrong value or a crash right after a jump-table, slot-copy or `sp`-writing site, more often while the host interrupts threads (the pause and suspend signals of garbage-collected titles, the crash handler, `dispatch` signal sources). Nothing is logged at the moment it happens.
+- **Cause:** the stubs save registers up to 112 bytes below `sp` without moving it ([Targets](#targets)). Darwin's arm64 ABI keeps 128 bytes there for that (the red zone); AArch64 Linux keeps none, and the kernel writes a signal frame right below the interrupted `sp` unless the handler runs on an alternate stack.
+- **Fix:** every guest thread installs a 64 KiB `sigaltstack` when it starts (`crash_thread_init` from `hle_thread.c`'s thread start and `main.c`), and every handler the host installs takes `SA_ONSTACK`: `crash.c`'s handler (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGALRM`), the pause signal in `hle_thread.c`, the thread suspend signal in `linux/compat.c` (`SIGRTMIN + 7`, which stands in for Mach's `thread_suspend`) and the signal sources of `linux/dispatch.c`.
+- **Open:** handlers that the C library or an Android app's runtime install are not the host's; whether they take `SA_ONSTACK` is not checked.
+- **Found on:** the Android port (no game yet), from the stubs' layout; not seen in a run.
 
 ## Relocations and module layout
 

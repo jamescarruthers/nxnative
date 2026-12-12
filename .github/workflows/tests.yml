@@ -93,7 +93,7 @@ jobs:
               '.github/workflows/lint-python.yml', '.github/workflows/lint-c.yml',
               '.github/workflows/gui-release.yml', '.github/workflows/fuzz.yml',
               '.github/workflows/pr-areas.yml', '.github/workflows/issue-areas.yml',
-              '.github/workflows/triage-report.yml',
+              '.github/workflows/triage-report.yml', '.github/workflows/linux-port.yml',
           )
 
           def is_gui_only_file(p):
