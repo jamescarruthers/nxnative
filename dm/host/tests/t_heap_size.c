@@ -67,9 +67,18 @@ static int heap_mprotect(void *addr, size_t size, int prot) {
     return mprotect(addr, size, prot);
 }
 static void *heap_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
+#ifdef __linux__
+    // Linux / Android: the whole block mapped over its memfd once, at start (hle_svc.c guest_memfd_init), is not a heap call
+    if ((flags & MAP_FIXED) && addr == g_as && size == g_reserve && g_as_fd < 0) return mmap(addr, size, prot, flags, fd, offset);
+#endif
     if (flags & MAP_FIXED) {
         map_calls++; last_addr = addr; last_size = size; last_prot = prot;
+#ifdef __linux__
+        // the heap given back is a fresh mapping of its own range of the block's memfd (guest_release), not anonymous memory
+        assert(flags == (MAP_SHARED | MAP_FIXED) && fd >= 0 && fd == g_as_fd && offset == (off_t)((uint8_t *)addr - g_as));
+#else
         assert(flags == (MAP_PRIVATE | MAP_ANON | MAP_FIXED) && fd == -1 && offset == 0);
+#endif
         assert(g_heap_cur == old_size && regs[0] == sentinel && regs[1] == requested);
         if (injected_map_error) { errno = injected_map_error; return MAP_FAILED; }
     }

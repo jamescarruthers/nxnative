@@ -17,19 +17,52 @@ LINUX_TESTS = t_language t_heap_size t_touch t_gesture t_oe t_friends t_thread_l
   t_home_quit t_front_input t_input_map t_front_present t_dualsense_mic t_gates t_symbols t_nro t_server_environment t_system_event t_sync_wait \
   t_arbitrate_lock t_notify_sched t_handoff_wait t_scheduler_config t_objmap t_stack_alloc t_nv t_vi_history t_nfc t_web_stack t_stall_log \
   t_fs_archive t_fs_commit_list t_fs_directory t_fs_mutation t_mii_sysdata t_save_sync_metadata t_altstack t_time t_session_events t_exl \
-  t_linux_compat
+  t_linux_compat t_net t_net_loopback t_net_eventfd t_ldn $(NET_LINUX_TESTS) $(AUDIO_LINUX_TESTS)
+# The audio tests run on linux/audiotoolbox.c, which cc.sh links: Core Audio's calls over a silent sink (glibc) or AAudio (Android)
+AUDIO_LINUX_TESTS = t_audio t_output_stream t_audio_spsc t_audio_stats t_audio_device
+# The Linux network tests with their own rules here (they include the Linux-only sources); their Apple counterparts are in LINUX_SKIPPED
+NET_LINUX_TESTS = t_net_resolve_linux t_ssl_linux t_lan_discovery_linux
+CMD_t_net = $(RUN) $(B)/t_net && $(RUN) $(B)/t_net --online
+CMD_t_ssl_linux = $(RUN) $(B)/t_ssl_linux --offline && $(RUN) $(B)/t_ssl_linux
 CMD_t_preempt = $(RUN) $(B)/t_preempt && $(RUN) $(B)/t_preempt --all-peers
 CMD_t_pause_stress = $(RUN) $(B)/t_pause_stress --seconds 1
 CMD_t_notify_sched = $(RUN) $(B)/t_notify_sched && $(RUN) $(B)/t_notify_sched --all-peers
 CMD_t_handoff_wait = $(RUN) $(B)/t_handoff_wait && $(RUN) $(B)/t_handoff_wait --all-peers
 CMD_t_scheduler_config = for m in default custom off empty large invalid backoff; do $(RUN) $(B)/t_scheduler_config $$m || exit 1; done
 CMD = $(if $(CMD_$(1)),$(CMD_$(1)),$(RUN) $(B)/$(1))
+# The memory model (hle_svc.c's guest block on a memfd, loader.c's images on memfds, linux/compat.c's aliasing): t_svc_memory's variants, run as Makefile's memory, memory-dirty,
+# memory-file and memory-profile run them; and t_loader_linux, with its own rule below (it loads the image linux_image.py rewrites at build time and links entry.S,
+# spelled for ELF as the host build spells it, linux/macho_asm.py). cc.sh drops ASan here, so t_svc_memory_16k runs without it
+PYTHON ?= python3
+MEM_LINUX_TESTS = t_svc_memory t_svc_memory_aligned t_svc_memory_unlimited t_svc_memory_auto_nx t_svc_memory_ounce t_svc_memory_ounce_unlimited t_svc_memory_16k t_svc_memory_dirty
+MEM_OWN_TESTS = t_loader_linux t_linux_vm
+LINUX_TESTS += $(MEM_LINUX_TESTS) $(MEM_OWN_TESTS)
+mem_file = rm -rf $(B)/gf-$(1) && mkdir -p $(B)/gf-$(1) && DM_GUEST_FILE=1 DM_GUEST_FILE_MIN_FREE=0 DM_GUEST_FILE_DIR="$(abspath $(B))/gf-$(1)" $(2)
+# test_memory_profile.py runs <DM_TEST_BUILD>/t_svc_memory itself: under qemu-user, through a script of that name that runs it there
+mem_wrap = mkdir -p $(B)/run-wrap && printf '\#!/bin/sh\nexec %s "%s" "$$@"\n' "$(RUN)" "$(abspath $(B))/t_svc_memory" >$(B)/run-wrap/t_svc_memory && chmod +x $(B)/run-wrap/t_svc_memory
+CMD_t_svc_memory = $(RUN) $(B)/t_svc_memory && DM_STACK_SIZE=0x01400000 $(RUN) $(B)/t_svc_memory --stack-probe \
+  && $(call mem_file,single,$(RUN) $(B)/t_svc_memory) && $(call mem_file,64m,DM_GUEST_FILE_CHUNK=64M $(RUN) $(B)/t_svc_memory) \
+  && $(if $(RUN),$(mem_wrap) && DM_TEST_BUILD=$(B)/run-wrap,DM_TEST_BUILD=$(B)) $(PYTHON) test_memory_profile.py
+CMD_t_svc_memory_aligned = $(RUN) $(B)/t_svc_memory_aligned && DM_ALIAS_SIZE=0x10000000 $(RUN) $(B)/t_svc_memory_aligned --alias-probe \
+  && DM_STACK_SIZE=0x01400000 $(RUN) $(B)/t_svc_memory_aligned --stack-probe
+CMD_t_svc_memory_ounce = $(RUN) $(B)/t_svc_memory_ounce && DM_ALIAS_SIZE=0x10000000 $(RUN) $(B)/t_svc_memory_ounce --alias-probe
+CMD_t_svc_memory_16k = $(RUN) $(B)/t_svc_memory_16k && $(call mem_file,16k,DM_GUEST_FILE_CHUNK=64M $(RUN) $(B)/t_svc_memory_16k)
+CMD_t_loader_linux = $(RUN) $(B)/t_loader_linux $(B)/limg
 
 # Left out, with the reason
 LINUX_SKIPPED = \
   "t_watch_sample: tests the Mac's /usr/bin/sample launcher (crash.c, TARGET_OS_OSX only)" \
   "t_resolution: its rule calls clang directly, not \$$(CLANG), so it cannot take the Linux target" \
-  "t_fs_case: its alias checks need a case-insensitive file system (APFS's default); on ext4 / f2fs no two guest names collide, so the host makes no alias to fail"
+  "t_fs_case: its alias checks need a case-insensitive file system (APFS's default); on ext4 / f2fs no two guest names collide, so the host makes no alias to fail" \
+  "t_net_resolve: fakes Apple's DNS-SD (dns_sd.h); the Linux resolver (getaddrinfo) is t_net_resolve_linux" \
+  "t_ssl: Objective-C against Security.framework (hle_ssl_apple.m); the Linux service (linux/hle_ssl_linux.c) is t_ssl_linux" \
+  "t_lan_discovery: Objective-C against Network.framework (lan_discovery.m); the Linux discovery (linux/lan_discovery_linux.c) is t_lan_discovery_linux" \
+  "t_audio_in: the Mac microphone (audio_input_mac.m): it defines the dm_audio_input_platform_* hooks, which audio_input.h makes inline off macOS" \
+  "t_audio_input: the Mac microphone, as t_audio_in" \
+  "t_album: checks the PNG with CoreGraphics / ImageIO; the Linux writer is linux/album_png_linux.c" \
+  "t_memstat: Objective-C (memstat.m); the Linux census is linux/memstat_linux.c" \
+  "t_crash_diag: Objective-C (memstat.m and crash.c's Mac report)" \
+  "t_svc_memory_tsan: there is no aarch64 TSan runtime here (cc.sh drops -fsanitize=thread), so it would be t_svc_memory again"
 # These need an arm64 machine; under qemu-user each has a check that cannot pass. t_account and t_account_save re-execute their own arm64 binary for a child, which
 # qemu-user cannot run without binfmt_misc, nor can t_save_sync's lock-across-execve check; in t_fs's two fork-and-abort checks qemu writes its own "uncaught target
 # signal" line over the child's stderr file, where the FATAL line was; t_cheats's DM_DETCLOCK check re-executes itself too. t_save_sync's unreadable-cloud checks (chmod 0) also need a user other than root.
@@ -53,16 +86,40 @@ endif
 $(B)/t_linux_compat: t_linux_compat.c ../linux/compat.c ../linux/dispatch.c ../linux/dm_linux_compat.h $(wildcard ../linux/include/*/*.h ../linux/include/*.h) $(B)/.compat FORCE | $(B)
 	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
 	$(LCC) -O1 -g -Wall -Werror -I.. -I../gen/$(GAME) -o $@ t_linux_compat.c
+NET_DEPS = ../hle_net_backend.c ../hle_net_resolve.c ../hle_net.h ../net_socket.h ../linux/net_compat.h $(B)/.compat FORCE | $(B)
+$(B)/t_net_resolve_linux: t_net_resolve_linux.c $(NET_DEPS)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -I.. -I../gen/$(GAME) -o $@ t_net_resolve_linux.c -lpthread
+$(B)/t_ssl_linux: t_ssl_linux.c ../linux/hle_ssl_linux.c ../linux/tls_engine.h ../ssl_backend.h $(NET_DEPS)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -I.. -I../gen/$(GAME) -o $@ t_ssl_linux.c ../hle_net_backend.c ../hle_net_resolve.c -lpthread
+$(B)/t_lan_discovery_linux: t_lan_discovery_linux.c ../linux/lan_discovery_linux.c ../linux/lan_nsd.h ../dm_lan_peers.h $(NET_DEPS)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -I.. -I../linux -I../gen/$(GAME) -o $@ t_lan_discovery_linux.c -lpthread
+# t_loader_linux: entry.S as the host build assembles it (preprocessed without the compat header, spelled for ELF by macho_asm.py), and the rewritten module
+ASM_CC = $(or $(DM_LINUX_CC),clang --target=aarch64-linux-gnu)
+$(B)/entry.o: ../entry.S ../linux/macho_asm.py | $(B)
+	$(ASM_CC) -E -x assembler-with-cpp -I.. ../entry.S -o $@.i
+	$(PYTHON) ../linux/macho_asm.py $@.i $@.s
+	$(ASM_CC) -c -x assembler $@.s -o $@
+$(B)/limg/main.patched.bin: linux_image.py $(wildcard ../../tools/*.py) | $(B)
+	$(PYTHON) linux_image.py $(B)/limg
+# t_linux_vm: linux/compat.c's Mach VM part alone
+$(B)/t_linux_vm: t_linux_vm.c ../linux/compat.c ../linux/include/mach/mach.h $(B)/.compat FORCE | $(B)
+	$(LCC) -O1 -g -Wall -Werror -I.. -o $@ t_linux_vm.c
+$(B)/t_loader_linux: t_loader_linux.c ../loader.c ../code_write.h ../dm.h ../hle.h $(B)/entry.o $(B)/limg/main.patched.bin $(B)/.compat FORCE | $(B)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -Wno-unused-function -I.. -I../gen/$(GAME) -o $@ t_loader_linux.c $(B)/entry.o
 $(B):
 	mkdir -p $@
 # tests/Makefile's rules do not name the compat layer, which cc.sh adds: a change to it removes the built tests, so build makes them again
-COMPAT = ../linux/cc.sh ../linux/compat.c ../linux/dispatch.c ../linux/blocks.c ../linux/dm_linux_compat.h $(shell find ../linux/include -name '*.h')
+COMPAT = ../linux/cc.sh ../linux/compat.c ../linux/dispatch.c ../linux/blocks.c ../linux/audiotoolbox.c ../linux/dm_linux_compat.h $(shell find ../linux/include -name '*.h')
 $(B)/.compat: $(COMPAT) | $(B)
 	rm -f $(addprefix $(B)/,$(LINUX_TESTS) $(QEMU_ONLY_SKIPPED))
 	touch $@
 build: $(B)/.compat | $(B)
-	@for t in $(filter-out t_linux_compat,$(LINUX_TESTS)); do $(SUB) $(B)/$$t >$(B)/$$t.build.log 2>&1 || echo "NOT BUILT $$t (see $(B)/$$t.build.log)"; done
-run: $(B)/t_linux_compat build
+	@for t in $(filter-out t_linux_compat $(NET_LINUX_TESTS) $(MEM_OWN_TESTS),$(LINUX_TESTS)); do $(SUB) $(B)/$$t >$(B)/$$t.build.log 2>&1 || echo "NOT BUILT $$t (see $(B)/$$t.build.log)"; done
+run: $(B)/t_linux_compat $(addprefix $(B)/,$(NET_LINUX_TESTS) $(MEM_OWN_TESTS)) build
 	@mkdir -p $(B)/tmp; pass=0; fail=0; nb=0; failed=""; \
 	$(foreach t,$(LINUX_TESTS),if [ ! -x $(B)/$(t) ]; then echo "NOT BUILT $(t)"; nb=$$((nb+1)); failed="$$failed $(t)"; \
 	  elif ( $(T) && export TMPDIR && $(call CMD,$(t)) ) >$(B)/$(t).run.log 2>&1; then echo "PASS      $(t)"; pass=$$((pass+1)); \
@@ -72,7 +129,7 @@ run: $(B)/t_linux_compat build
 	[ -z "$$failed" ] || { echo "failed or not built:$$failed"; exit 1; }
 # one test: make -f Makefile.linux GAME=<id> one T1=t_fs
 one: | $(B)
-	$(if $(filter t_linux_compat,$(T1)),$(MAKE) --no-print-directory -f Makefile.linux GAME=$(GAME) $(B)/t_linux_compat,$(SUB) $(B)/$(T1))
+	$(if $(filter t_linux_compat $(NET_LINUX_TESTS) $(MEM_OWN_TESTS),$(T1)),$(MAKE) --no-print-directory -f Makefile.linux GAME=$(GAME) $(B)/$(T1),$(SUB) $(B)/$(T1))
 	@mkdir -p $(B)/tmp; $(T) && export TMPDIR && $(call CMD,$(T1))
 clean:
 	rm -rf $(B)

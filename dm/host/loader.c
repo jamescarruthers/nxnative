@@ -14,6 +14,9 @@
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
 #endif
+#ifdef __linux__
+#include <mach/mach.h>   // the compat layer's (linux/include): dm_linux_memfd, dm_linux_vm_share
+#endif
 
 module_t *g_mod;
 int g_nmod;
@@ -1272,6 +1275,22 @@ static void undo_alias_cuts(module_t *m) {
     LOG("%s: %d cuts for a small alias region undone (alias region %#zx)", m->name, m->n_alias_cut, a);
 }
 
+#ifdef __linux__
+// Linux / Android: a module's image on a memfd of its own, mapped shared, instead of anonymous pages. Everything that maps a module's code a second time (code_write.h's write
+// alias, cheats, exlaunch, the probes, nn::jit) asks mach_vm_remap for it, and Linux can map a range again only from a file (include/mach/mach.h vm_remap): the mapping is
+// registered with its memfd (dm_linux_vm_share), which keeps its own descriptor, so these aliases map the same file and see every write. The memfd is sparse (the .bss
+// takes memory only where the game writes it). Protections are as with anonymous pages: mprotect gives a mapping exactly the protection asked, never PROT_BTI, so the game's
+// code and the patch area stay unguarded (the game's code has no BTI landing pads; entry.S's gate stubs have theirs). at: the slot, or NULL for anywhere
+static uint8_t *image_mmap(module_t *m, uint8_t *at, size_t len) {
+    int fd = dm_linux_memfd(m->name, len);
+    if (fd < 0) die("%s: memfd of %#zx bytes for the image (errno %d)", m->name, len, errno);
+    uint8_t *a = mmap(at, len, PROT_READ | PROT_WRITE, MAP_SHARED | (at ? MAP_FIXED : 0), fd, 0);
+    if (a == MAP_FAILED) die("%s mmap %#zx (memfd, errno %d)", m->name, len, errno);
+    if (dm_linux_vm_share(a, len, fd, 0)) LOG("[RED] %s: the image's memfd is not registered for aliasing (errno %d): the write alias, cheats and exlaunch fall back to mremap", m->name, errno);
+    close(fd);
+    return a;
+}
+#endif
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
 // what lies between (ro and data on the same page can only go together) is writable
 static void map_image(module_t *m, const char *dir) {
@@ -1286,8 +1305,12 @@ static void map_image(module_t *m, const char *dir) {
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
         uint8_t *slot = jit_slot(m, m->size, pre);
         if (!slot && m->span_slot && m->span_len >= pre + m->size) slot = m->span_slot + pre;
+#ifdef __linux__
+        uint8_t *a = image_mmap(m, slot ? slot - pre : NULL, pre + m->size);
+#else
         uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
+#endif
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
         free(raw);
@@ -1304,8 +1327,12 @@ static void map_image(module_t *m, const char *dir) {
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
     uint8_t *slot = jit_slot(m, m->size, 0);
     if (!slot && m->span_slot && m->span_len >= m->size) slot = m->span_slot;
+#ifdef __linux__
+    m->base = image_mmap(m, slot, m->size);
+#else
     m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
+#endif
     memcpy(m->base, raw, sz); free(raw); install_key_page(m); undo_alias_cuts(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);

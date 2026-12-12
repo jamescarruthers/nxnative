@@ -5,7 +5,7 @@
 //   thread_info (THREAD_BASIC_INFO: run state, CPU time) reads /proc/self/task/<tid>/stat; task_threads lists /proc/self/task.
 //   vm_region_64 / mach_vm_region: the mapping that holds the address, or the next one above it, from /proc/self/maps (start, size, protection).
 //   task_info (TASK_VM_INFO): footprint from /proc/self/status (resident anonymous + swapped = Darwin's internal + compressed; resident file = external).
-//   vm_remap / mach_vm_remap: an alias of a shared mapping only (mremap with an old size of 0); see the declaration.
+//   vm_remap / mach_vm_remap: an alias of a shared mapping only (a registered memfd, mremap with an old size of 0); see the declaration.
 // It is deliberately partial: thread policies and exception ports are NOT declared here, so a source that needs them fails to compile on Linux until it has a Linux branch of its own.
 //   vm_read_overwrite / vm_write: copy without faulting, failing on an unmapped or protected page as Mach does (process_vm_readv / process_vm_writev; qemu-user and
 //   seccomp-filtered processes lack them, so a pipe copy is the fallback: the kernel's copy from or to the address fails with EFAULT instead of raising SIGSEGV).
@@ -85,9 +85,37 @@ typedef struct { vm_prot_t protection, max_protection; vm_inherit_t inheritance;
 #define VM_REGION_BASIC_INFO_COUNT_64 ((mach_msg_type_number_t)(sizeof(vm_region_basic_info_data_64_t) / sizeof(int)))
 kern_return_t vm_region_64(task_t task, vm_address_t *address, vm_size_t *size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object);
 kern_return_t mach_vm_region(task_t task, mach_vm_address_t *address, mach_vm_size_t *size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object);
-// vm_remap / mach_vm_remap with copy = FALSE: a second mapping of the same pages, by mremap with an old size of 0. Linux can do that only for a shared mapping (memfd,
-// MAP_SHARED): a private one (MAP_PRIVATE | MAP_ANON, a MAP_PRIVATE file) fails with KERN_FAILURE and a [RED] line, as does copy = TRUE, rather than handing back a
-// mapping that only looks like an alias. cur / max: the source's protection / read+write+execute. VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE replaces what is at *target
+// vm_region_recurse_64 / mach_vm_region_recurse (VM_REGION_SUBMAP_INFO_64): the same lookup; Linux has no submaps, so is_submap is 0 at every depth. Filled: protection,
+// max_protection (read+write+execute: Linux keeps none), offset, share_mode (SM_SHARED for a shared mapping, SM_COW for a private file mapping, SM_PRIVATE for anonymous
+// memory) and external_pager (1 for a mapping of a file on a file system, 0 for anonymous memory, memfds and shared anonymous memory: what Mach's vnode pager covers).
+// The page counts, ref_count, object ids and user_tag are not in /proc/self/maps: they are 0
+typedef int *vm_region_recurse_info_t;
+typedef struct {
+    vm_prot_t protection, max_protection; vm_inherit_t inheritance; unsigned long long offset; unsigned int user_tag, pages_resident, pages_shared_now_private, pages_swapped_out,
+    pages_dirtied, ref_count; unsigned short shadow_depth; unsigned char external_pager, share_mode; boolean_t is_submap; int behavior; unsigned int object_id;
+    unsigned short user_wired_count; unsigned int pages_reusable; unsigned long long object_id_full;
+} vm_region_submap_info_data_64_t;
+#define VM_REGION_SUBMAP_INFO_COUNT_64 ((mach_msg_type_number_t)(sizeof(vm_region_submap_info_data_64_t) / sizeof(int)))
+#define SM_COW 1
+#define SM_PRIVATE 2
+#define SM_EMPTY 3
+#define SM_SHARED 4
+kern_return_t vm_region_recurse_64(task_t task, vm_address_t *address, vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count);
+kern_return_t mach_vm_region_recurse(task_t task, mach_vm_address_t *address, mach_vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count);
+// vm_remap / mach_vm_remap with copy = FALSE: a second mapping of the same pages. Linux can do that only for a shared mapping (memfd, MAP_SHARED): a private one
+// (MAP_PRIVATE | MAP_ANON, a MAP_PRIVATE file) fails with KERN_FAILURE and a [RED] line, as does copy = TRUE, rather than handing back a mapping that only looks like an alias.
+// Each mapping the source range spans is mapped again on its own: from the descriptor dm_linux_vm_share registered for it (below), else by mremap with an old size of 0
+// (the kernel's own alias of a shared mapping), else through /proc/self/map_files (qemu-user; it takes a privilege an Android app has not). cur / max: the source's protection /
+// read+write+execute. VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE replaces what is at *target
+// Memory the host aliases comes from a memfd the owner keeps (loader.c's module images, hle_svc.c's guest block, hle_jit.c's code memory): dm_linux_memfd makes one (the
+// memfd_create system call, which bionic declares only from API 30; close-on-exec; sized, sparse). dm_linux_vm_share registers [addr, addr + len) as fd's range from off
+// (the table keeps a descriptor of its own: the caller may close fd); mach_vm_remap maps that descriptor for a source the table covers, as long as /proc/self/maps shows the
+// same file at the same offset there (a range since mapped over by something else is not taken for it). dm_linux_vm_unshare drops a range; dm_linux_vm_share_fd gives the
+// descriptor registered at addr (the table's own: do not close it) and its file offset, or -1 (linux/compat.c)
+int dm_linux_memfd(const char *name, uint64_t size);
+int dm_linux_vm_share(void *addr, size_t len, int fd, uint64_t off);
+void dm_linux_vm_unshare(void *addr, size_t len);
+int dm_linux_vm_share_fd(const void *addr, uint64_t *off);
 #ifndef FALSE
 #define FALSE 0
 #endif

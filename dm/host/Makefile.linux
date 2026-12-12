@@ -90,10 +90,8 @@ ifeq ($(TARGET),android)
 HOST_C := $(filter-out hle_movie_avc.c,$(HOST_C))
 LINUX_SRC += linux/movie_avc_android.c
 endif
-# Not linked yet, each with its reason (2026-12-12, another agent's work in progress). A file leaves this list when it compiles for Linux; what it provides is then its own
-#   hle_jit.c: nn::jit (MAP_JIT, pthread_jit_write_protect_np, the Mach VM aliasing of its code memory): the memory model's Linux port, not done. Without it nn::jit's
-#     imports are unimplemented (a [RED] line at a game's first jit call); no game in the games table that boots on Linux needs it before then
-LINUX_PENDING = hle_jit.c
+# Not linked yet, each with its reason. A file leaves this list when it compiles for Linux; what it provides is then its own. None at present
+LINUX_PENDING =
 HOST_C := $(filter-out $(LINUX_PENDING),$(HOST_C))
 # dm/gfx: the Mac Makefile's C sources (the services nv and vi, the NVN record layer hle_nvn.c and its capture, the texture code) and its two assembly files; its .m, .cpp
 # and Metal are the Metal backend, whose replay layer (nvn_mtl.m: the mtl_* functions hle_nvn.c calls) linux/gfx_null_linux.c stands in for: no picture

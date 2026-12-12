@@ -420,20 +420,37 @@ static int maps_each(int (*fn)(uint64_t lo, uint64_t hi, const char *perm, void 
     close(fd);
     return r;
 }
-struct region_q { uint64_t at, lo, hi; char perm[4]; };
+// One mapping's line after its addresses: "rwxp offset major:minor inode path" (the path may be absent or cut off)
+struct maps_line { char perm[4]; uint64_t off, ino; unsigned dev_major, dev_minor; const char *path; };
+static void maps_parse(const char *rest, struct maps_line *l) {
+    memset(l, 0, sizeof *l); memcpy(l->perm, rest, 4);
+    char *e; l->off = strtoull(rest + 5, &e, 16);
+    if (*e == ' ') { l->dev_major = (unsigned)strtoul(e + 1, &e, 16); if (*e == ':') l->dev_minor = (unsigned)strtoul(e + 1, &e, 16); }
+    if (*e == ' ') l->ino = strtoull(e + 1, &e, 10);
+    while (*e == ' ') e++;
+    l->path = e;
+}
+// Whether a mapping is a file the kernel pages in and out (Mach's external pager: a vnode), not anonymous or shared memory: a path on a file system, but not a memfd
+// ("/memfd:name (deleted)"), shared anonymous memory ("/dev/zero (deleted)"), System V shared memory ("/SYSV...") or a tmpfs-backed name the kernel gives ("[anon_shmem:...]")
+static int maps_external(const struct maps_line *l) {
+    return l->ino && l->path[0] == '/' && strncmp(l->path, "/memfd:", 7) && strncmp(l->path, "/dev/zero", 9) && strncmp(l->path, "/SYSV", 5);
+}
+struct region_q { uint64_t at, lo, hi; struct maps_line l; char path[64]; };
 static int region_fn(uint64_t lo, uint64_t hi, const char *perm, void *ctx) {
     struct region_q *q = ctx;
     if (hi <= q->at) return 0;
-    q->lo = lo; q->hi = hi; memcpy(q->perm, perm, 4);
+    q->lo = lo; q->hi = hi; maps_parse(perm, &q->l);
+    snprintf(q->path, sizeof q->path, "%s", q->l.path); q->l.path = q->path;   // the line's buffer is gone once maps_each returns
     return 1;
 }
+static vm_prot_t maps_prot(const char *perm) { return (perm[0] == 'r' ? VM_PROT_READ : 0) | (perm[1] == 'w' ? VM_PROT_WRITE : 0) | (perm[2] == 'x' ? VM_PROT_EXECUTE : 0); }
 static kern_return_t region(uint64_t *address, uint64_t *size, vm_region_info_t info, mach_msg_type_number_t *count) {
     if (!count || *count < VM_REGION_BASIC_INFO_COUNT_64) return KERN_INVALID_ARGUMENT;
     struct region_q q = {.at = *address};
     if (maps_each(region_fn, &q) != 1) return KERN_INVALID_ADDRESS;   // none at or above: as Mach
     vm_region_basic_info_data_64_t *bi = (vm_region_basic_info_data_64_t *)info; memset(bi, 0, sizeof *bi);
-    bi->protection = (q.perm[0] == 'r' ? VM_PROT_READ : 0) | (q.perm[1] == 'w' ? VM_PROT_WRITE : 0) | (q.perm[2] == 'x' ? VM_PROT_EXECUTE : 0);
-    bi->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE; bi->shared = q.perm[3] == 's';
+    bi->protection = maps_prot(q.l.perm);
+    bi->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE; bi->shared = q.l.perm[3] == 's'; bi->offset = q.l.off;
     *address = q.lo; *size = q.hi - q.lo; *count = VM_REGION_BASIC_INFO_COUNT_64;
     return KERN_SUCCESS;
 }
@@ -448,6 +465,30 @@ kern_return_t mach_vm_region(task_t task, mach_vm_address_t *address, mach_vm_si
     (void)task; if (object) *object = MACH_PORT_NULL;
     if (flavor != VM_REGION_BASIC_INFO_64) return KERN_INVALID_ARGUMENT;
     return region(address, size, info, count);
+}
+// The submap view: Linux has no submaps (is_submap 0 at any depth). Filled from the mapping's line: protection, offset, share mode, external pager; the page counts
+// (pages_resident, pages_dirtied, ...) and object ids are not in /proc/self/maps and stay 0 (include/mach/mach.h)
+static kern_return_t region_recurse(uint64_t *address, uint64_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count) {
+    if (!count || *count < VM_REGION_SUBMAP_INFO_COUNT_64 || !depth) return KERN_INVALID_ARGUMENT;
+    struct region_q q = {.at = *address};
+    if (maps_each(region_fn, &q) != 1) return KERN_INVALID_ADDRESS;
+    vm_region_submap_info_data_64_t *si = (vm_region_submap_info_data_64_t *)info; memset(si, 0, sizeof *si);
+    si->protection = maps_prot(q.l.perm); si->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE; si->offset = q.l.off;
+    si->external_pager = (unsigned char)maps_external(&q.l);
+    si->share_mode = q.l.perm[3] == 's' ? SM_SHARED : q.l.ino ? SM_COW : SM_PRIVATE;
+    si->is_submap = 0;
+    *address = q.lo; *size = q.hi - q.lo; *count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    return KERN_SUCCESS;
+}
+kern_return_t vm_region_recurse_64(task_t task, vm_address_t *address, vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count) {
+    (void)task;
+    uint64_t a = *address, s = 0; kern_return_t kr = region_recurse(&a, &s, depth, info, count);
+    if (kr == KERN_SUCCESS) { *address = (vm_address_t)a; *size = (vm_size_t)s; }
+    return kr;
+}
+kern_return_t mach_vm_region_recurse(task_t task, mach_vm_address_t *address, mach_vm_size_t *size, natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count) {
+    (void)task;
+    return region_recurse(address, size, depth, info, count);
 }
 static int top_fn(uint64_t lo, uint64_t hi, const char *perm, void *ctx) { (void)lo; (void)perm; if (hi > *(uint64_t *)ctx && hi < (1ull << 60)) *(uint64_t *)ctx = hi; return 0; }
 uint64_t dm_linux_vm_max_address(void) {
@@ -643,18 +684,72 @@ FILE *funopen(const void *cookie, int (*readfn)(void *, char *, int), int (*writ
 }
 #endif
 
+// ---- memory the host aliases: memfds and their mappings (include/mach/mach.h dm_linux_memfd, dm_linux_vm_share) ----
+// A table of address ranges and the file range mapped there (a descriptor of its own, dup'ed, and the file's device and inode). mach_vm_remap maps that descriptor again for a
+// range the table covers, when /proc/self/maps still shows the same file at the same offset there: no mremap with an old size of 0, no /proc/self/map_files
+#include <sys/sysmacros.h>
+int dm_linux_memfd(const char *name, uint64_t size) {
+    int fd = (int)syscall(SYS_memfd_create, name, 1u /* MFD_CLOEXEC */);   // the system call: bionic declares memfd_create only from API 30
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)size)) { int e = errno; close(fd); errno = e; return -1; }
+    return fd;
+}
+struct vshare { uint64_t lo, hi, off, ino; dev_t dev; int fd; };
+static struct vshare *g_vs; static int g_nvs, g_cvs;
+static pthread_mutex_t g_vs_mu = PTHREAD_MUTEX_INITIALIZER;
+// Take [lo, hi) out of the table (caller holds g_vs_mu): entries inside it go, entries across its ends are cut (a split one gets a descriptor of its own). -1 when out of memory
+static int vs_cut(uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < g_nvs; i++) {
+        struct vshare *v = &g_vs[i];
+        if (v->hi <= lo || v->lo >= hi) continue;
+        if (v->lo < lo && v->hi > hi) {   // split in two
+            if (g_nvs == g_cvs) { int c = g_cvs ? 2 * g_cvs : 16; struct vshare *t = realloc(g_vs, (size_t)c * sizeof *t); if (!t) return -1; g_vs = t; g_cvs = c; v = &g_vs[i]; }
+            int fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 0); if (fd < 0) return -1;
+            g_vs[g_nvs++] = (struct vshare){hi, v->hi, v->off + (hi - v->lo), v->ino, v->dev, fd};
+            v->hi = lo;
+        } else if (v->lo < lo) v->hi = lo;
+        else if (v->hi > hi) { v->off += hi - v->lo; v->lo = hi; }
+        else { close(v->fd); g_vs[i--] = g_vs[--g_nvs]; }
+    }
+    return 0;
+}
+int dm_linux_vm_share(void *addr, size_t len, int fd, uint64_t off) {
+    uint64_t lo = (uintptr_t)addr, hi = lo + len; struct stat st;
+    if (!len || hi < lo || fstat(fd, &st)) { errno = EINVAL; return -1; }
+    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0); if (d < 0) return -1;
+    pthread_mutex_lock(&g_vs_mu);
+    int r = vs_cut(lo, hi);
+    if (!r && g_nvs == g_cvs) { int c = g_cvs ? 2 * g_cvs : 16; struct vshare *t = realloc(g_vs, (size_t)c * sizeof *t); if (t) { g_vs = t; g_cvs = c; } else r = -1; }
+    if (!r) g_vs[g_nvs++] = (struct vshare){lo, hi, off, (uint64_t)st.st_ino, st.st_dev, d};
+    pthread_mutex_unlock(&g_vs_mu);
+    if (r) { close(d); errno = ENOMEM; }
+    return r;
+}
+void dm_linux_vm_unshare(void *addr, size_t len) {
+    pthread_mutex_lock(&g_vs_mu);
+    if (vs_cut((uintptr_t)addr, (uintptr_t)addr + len)) RED_ONCE("linux: dm_linux_vm_unshare: out of memory splitting an entry; the range stays in the table");
+    pthread_mutex_unlock(&g_vs_mu);
+}
+int dm_linux_vm_share_fd(const void *addr, uint64_t *off) {
+    uint64_t a = (uintptr_t)addr; int fd = -1;
+    pthread_mutex_lock(&g_vs_mu);
+    for (int i = 0; i < g_nvs && fd < 0; i++) if (a >= g_vs[i].lo && a < g_vs[i].hi) { fd = g_vs[i].fd; if (off) *off = g_vs[i].off + (a - g_vs[i].lo); }
+    pthread_mutex_unlock(&g_vs_mu);
+    return fd;
+}
+
 // ---- vm_remap / mach_vm_remap (include/mach/mach.h) ----
 #define SHARE_PIECES 64
-struct share_q { uint64_t lo, hi; int ok, n; vm_prot_t prot; struct { uint64_t lo, hi, file_off; int prot; } piece[SHARE_PIECES]; };
+struct share_piece { uint64_t lo, hi, file_off, ino; unsigned dev_major, dev_minor; int prot; };
+struct share_q { uint64_t lo, hi; int ok, n; vm_prot_t prot; struct share_piece piece[SHARE_PIECES]; };
 static int share_fn(uint64_t lo, uint64_t hi, const char *perm, void *ctx) {   // ok while [q->lo, q->hi) is covered by shared mappings, from the lowest up
     struct share_q *q = ctx;
     if (hi <= q->lo) return 0;
     if (lo > q->lo || perm[3] != 's') { q->ok = 0; return 1; }
+    struct maps_line l; maps_parse(perm, &l);
     int prot = (perm[0] == 'r' ? PROT_READ : 0) | (perm[1] == 'w' ? PROT_WRITE : 0) | (perm[2] == 'x' ? PROT_EXEC : 0);
-    if (!q->n) q->prot = (prot & PROT_READ ? VM_PROT_READ : 0) | (prot & PROT_WRITE ? VM_PROT_WRITE : 0) | (prot & PROT_EXEC ? VM_PROT_EXECUTE : 0);
-    if (q->n < SHARE_PIECES) {   // each mapping: where it lies in its file, for the map_files path (which maps them one by one)
-        q->piece[q->n].lo = lo; q->piece[q->n].hi = hi; q->piece[q->n].prot = prot; q->piece[q->n].file_off = strtoull(perm + 5, NULL, 16);
-    }
+    if (!q->n) q->prot = maps_prot(perm);
+    if (q->n < SHARE_PIECES) q->piece[q->n] = (struct share_piece){lo, hi, l.off, l.ino, l.dev_major, l.dev_minor, prot};   // each mapping and where it lies in its file
     q->n++;
     q->lo = hi;
     if (hi >= q->hi) { q->ok = 1; return 1; }
@@ -679,19 +774,31 @@ static int map_file_open(uint64_t lo, uint64_t hi) {
     closedir(d);
     return fd;
 }
-// The map_files path: the pieces' files mapped again, shared, one after the other in a reservation of the whole range (at *at, or anywhere). MAP_FAILED when one cannot be
-static void *remap_files(const struct share_q *q, uint64_t src, uint64_t size, void *at) {
-    if (q->n > SHARE_PIECES) return MAP_FAILED;
-    uint8_t *base = mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
-    if (base == MAP_FAILED) return MAP_FAILED;
-    for (int i = 0; i < q->n; i++) {
-        uint64_t lo = q->piece[i].lo > src ? q->piece[i].lo : src, hi = q->piece[i].hi < src + size ? q->piece[i].hi : src + size;
-        int fd = map_file_open(q->piece[i].lo, q->piece[i].hi);
-        void *r = fd < 0 ? MAP_FAILED : mmap(base + (lo - src), hi - lo, q->piece[i].prot, MAP_SHARED | MAP_FIXED, fd, (off_t)(q->piece[i].file_off + (lo - q->piece[i].lo)));
-        if (fd >= 0) close(fd);
-        if (r == MAP_FAILED) { if (!at) munmap(base, size); return MAP_FAILED; }
+// One piece [lo, hi) of the source, inside one mapping p, mapped again at `to`: from the descriptor the table holds for it (the same file at the same offset), else by mremap with
+// an old size of 0 from that piece alone (it maps the piece's own file from the piece's offset, with its mapping's protection), else through /proc/self/map_files. 0 on success
+static int remap_piece(const struct share_piece *p, uint64_t lo, uint64_t hi, uint8_t *to) {
+    uint64_t file_off = p->file_off + (lo - p->lo);
+    int fd = -1; uint64_t off = 0;
+    pthread_mutex_lock(&g_vs_mu);
+    for (int i = 0; i < g_nvs; i++) {
+        const struct vshare *v = &g_vs[i];
+        if (lo < v->lo || hi > v->hi || v->ino != p->ino || v->off + (lo - v->lo) != file_off) continue;
+        if (p->dev_major | p->dev_minor) { if (major(v->dev) != p->dev_major || minor(v->dev) != p->dev_minor) continue; }
+        fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 0); off = v->off + (lo - v->lo); break;
     }
-    return base;
+    pthread_mutex_unlock(&g_vs_mu);
+    if (fd >= 0) {
+        void *r = mmap(to, hi - lo, p->prot, MAP_SHARED | MAP_FIXED, fd, (off_t)off);
+        close(fd);
+        if (r == to) return 0;
+    }
+    if (mremap((void *)(uintptr_t)lo, 0, hi - lo, MREMAP_MAYMOVE | MREMAP_FIXED, to) == to) return 0;
+    // qemu-user does not emulate mremap with an old size of 0 (ENOMEM). Opening a map_files link takes CAP_SYS_ADMIN (CAP_CHECKPOINT_RESTORE from Linux 5.9), which an Android app has not:
+    // there the table or mremap must do
+    fd = map_file_open(p->lo, p->hi);
+    void *r = fd < 0 ? MAP_FAILED : mmap(to, hi - lo, p->prot, MAP_SHARED | MAP_FIXED, fd, (off_t)file_off);
+    if (fd >= 0) close(fd);
+    return r == to ? 0 : -1;
 }
 kern_return_t mach_vm_remap(task_t target_task, mach_vm_address_t *target_address, mach_vm_size_t size, mach_vm_address_t mask, int flags, task_t src_task,
                             mach_vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection, vm_prot_t *max_protection, vm_inherit_t inheritance) {
@@ -708,14 +815,25 @@ kern_return_t mach_vm_remap(task_t target_task, mach_vm_address_t *target_addres
                  (unsigned long long)src_address, (unsigned long long)size);
         return KERN_FAILURE;
     }
-    int fl = MREMAP_MAYMOVE | (flags & VM_FLAGS_ANYWHERE ? 0 : MREMAP_FIXED);
-    void *r = flags & VM_FLAGS_ANYWHERE ? mremap((void *)(uintptr_t)src_address, 0, size, fl)
-                                        : mremap((void *)(uintptr_t)src_address, 0, size, fl, (void *)(uintptr_t)*target_address);   // MREMAP_FIXED replaces what was there
-    // qemu-user does not emulate mremap with an old size of 0 (ENOMEM). The mappings' files, opened again through /proc/self/map_files and mapped shared, give the same
-    // pages; opening those links takes CAP_SYS_ADMIN (CAP_CHECKPOINT_RESTORE from Linux 5.9), so an Android app has only the mremap path
-    if (r == MAP_FAILED) r = remap_files(&q, src_address, size, flags & VM_FLAGS_ANYWHERE ? NULL : (void *)(uintptr_t)*target_address);
-    if (r == MAP_FAILED) return KERN_NO_SPACE;
-    *target_address = (uintptr_t)r;
+    if (q.n > SHARE_PIECES) {
+        RED_ONCE("linux: vm_remap of %#llx (+%#llx) spans %d mappings, more than %d", (unsigned long long)src_address, (unsigned long long)size, q.n, SHARE_PIECES);
+        return KERN_FAILURE;
+    }
+    // Each mapping of the source separately, into a reservation of the whole range (at the address asked for, replacing what is there, or anywhere): the pieces may be
+    // different files, or one file at offsets that do not follow on, which one mremap of the whole range would not reproduce
+    int fixed = !(flags & VM_FLAGS_ANYWHERE);
+    uint8_t *base = mmap(fixed ? (void *)(uintptr_t)*target_address : NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (fixed ? MAP_FIXED : 0), -1, 0);
+    if (base == MAP_FAILED) return KERN_NO_SPACE;
+    for (int i = 0; i < q.n; i++) {
+        uint64_t lo = q.piece[i].lo > src_address ? q.piece[i].lo : src_address, hi = q.piece[i].hi < src_address + size ? q.piece[i].hi : src_address + size;
+        if (remap_piece(&q.piece[i], lo, hi, base + (lo - src_address))) {
+            RED_ONCE("linux: vm_remap of %#llx (+%#llx): its piece %#llx-%#llx could not be mapped again (errno %d)", (unsigned long long)src_address, (unsigned long long)size,
+                     (unsigned long long)lo, (unsigned long long)hi, errno);
+            if (!fixed) munmap(base, size);   // a fixed target is left inaccessible: what was there is gone, as the mapping the caller asked for replaces it
+            return KERN_NO_SPACE;
+        }
+    }
+    *target_address = (uintptr_t)base;
     if (cur_protection) *cur_protection = q.prot;
     if (max_protection) *max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
     return KERN_SUCCESS;
@@ -891,6 +1009,7 @@ kern_return_t thread_policy_set(thread_act_t thread, thread_policy_flavor_t flav
     if (flavor == THREAD_TIME_CONSTRAINT_POLICY && info && count >= THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
         const thread_time_constraint_policy_data_t *p = (const void *)info;
         a.policy = 6;   // SCHED_DEADLINE
+        a.flags = 0x01; // SCHED_FLAG_RESET_ON_FORK: the kernel refuses clone() from a deadline thread (EAGAIN) without it, and these threads create threads (dispatch timers)
         a.runtime = p->computation; a.deadline = p->constraint; a.period = p->period;
     } else if (flavor == THREAD_STANDARD_POLICY) a.policy = SCHED_OTHER;
     else { RED_ONCE("linux: thread_policy_set flavor %d is not implemented", flavor); return KERN_INVALID_ARGUMENT; }
