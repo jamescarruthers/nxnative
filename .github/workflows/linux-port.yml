@@ -82,6 +82,18 @@ jobs:
           command -v glslangValidator && command -v spirv-val
           python dm/tools/run_tool_tests.py --logs logs/python --gha dm/tools/tests/test_rewrite_target.py dm/tools/tests/test_dmsh_spv.py \
             dm/tools/tests/test_docs.py dm/tools/tests/test_env_switches.py dm/tools/tests/test_apk_notices.py
+      - name: Show the output of each host test that failed
+        # The run target prints only FAIL <test>; the test's own output is in its run log, which this step prints and copies beside the other logs for the artifact
+        if: failure()
+        run: |
+          mkdir -p logs/host-run
+          for t in $(sed -n 's/^failed or not built://p' logs/host-tests.log 2>/dev/null); do
+            for f in dm/host/tests/build/linux/$t.run.log dm/host/tests/build/linux/$t.build.log; do
+              [ -f "$f" ] || continue
+              cp "$f" logs/host-run/
+              echo "::group::$f (last 200 lines)"; tail -n 200 "$f"; echo "::endgroup::"
+            done
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
