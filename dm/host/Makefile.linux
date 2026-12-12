@@ -91,7 +91,8 @@ $(OPUS_LIB): $(patsubst $(OPUS)/%.c,$(O)/opus/%.o,$(OPUS_SRC))
 	rm -f $@; $(AR) rcs $@ $^
 # ---- fdk-aac: the AAC decoder behind linux/aac_linux.c's AudioConverter (Linux and Android only: AudioToolbox decodes AAC on Apple). Its own block, all of it here ----
 # The 97 C++ sources of dm/third_party/fdk-aac (the decoder half; README.md there), compiled by the target's clang as C++ without exceptions or RTTI, as upstream builds them. They call
-# only the C library (no operator new, no C++ runtime), so the link stays a C link with no libstdc++ / libc++; x18 stays reserved, as in the host's own code. The library goes
+# only the C library (no operator new, no C++ runtime), so the link stays a C link with no libstdc++ / libc++, and -nostdinc++ keeps the compile off the C++ standard headers too (a machine with the cross gcc but not the cross g++ has
+# half of them: <stdlib.h> then finds libstdc++'s wrapper and fails on bits/c++config.h); x18 stays reserved, as in the host's own code. The library goes
 # after the host's objects through TARGET_LIBS, and aac_linux.c (a linux/*_linux.c source, so in LINUX_SRC) gets the decoder's two public include folders
 FDK = ../third_party/fdk-aac/cpp
 FDK_SRC = $(sort $(wildcard $(FDK)/*/src/*.cpp))
@@ -99,7 +100,7 @@ FDK_LIB = $(O)/fdk-aac/libfdk-aac.a
 FDK_INC = -I$(FDK)/libAACdec/include -I$(FDK)/libSYS/include
 $(O)/fdk-aac/%.o: $(FDK)/%.cpp $(sort $(shell find $(FDK) -name '*.h') $(wildcard $(FDK)/*/src/arm/*.cpp)) Makefile.linux
 	@mkdir -p $(dir $@)
-	$(CC_T) -x c++ -O2 -g -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti -ffixed-x18 $(addprefix -I,$(wildcard $(FDK)/*/include)) -c $< -o $@
+	$(CC_T) -x c++ -O2 -g -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti -nostdinc++ -ffixed-x18 $(addprefix -I,$(wildcard $(FDK)/*/include)) -c $< -o $@
 $(FDK_LIB): $(patsubst $(FDK)/%.cpp,$(O)/fdk-aac/%.o,$(FDK_SRC))
 	rm -f $@; $(AR) rcs $@ $^
 fdk-aac: $(FDK_LIB)
