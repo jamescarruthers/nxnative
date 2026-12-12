@@ -2,8 +2,21 @@
 #include "nvn_capture.h"
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <compression.h>
 __asm__(".linker_option \"-lcompression\"");   // libcompression (LZFSE) links itself: the host, the iOS app and the tests that compile this file need no link flag
+#else
+// Linux / Android: no libcompression. The queue needs this file for its record walk (cap_rec_fields); for the capture file itself, a chunk is written raw (an encode that
+// returns 0 keeps CAP_RAW, as when LZFSE does not shrink it) and an LZFSE chunk from an Apple capture is refused with a red line. Open: an LZFSE decoder for Linux
+#include <stdio.h>
+#define COMPRESSION_LZFSE 0
+static size_t compression_encode_buffer(uint8_t *dst, size_t dn, const uint8_t *src, size_t sn, void *scratch, int alg) { (void)dst; (void)dn; (void)src; (void)sn; (void)scratch; (void)alg; return 0; }
+static size_t compression_decode_buffer(uint8_t *dst, size_t dn, const uint8_t *src, size_t sn, void *scratch, int alg) {
+    (void)dst; (void)dn; (void)src; (void)sn; (void)scratch; (void)alg;
+    static int once; if (!once++) fprintf(stderr, "[dm] [RED] nvn_capture: an LZFSE chunk cannot be read on this platform (no decoder)\n");
+    return 0;
+}
+#endif
 
 // The walk below names every pointer field of every payload by its offset. A change to a payload struct in nvn_obj.h must come here too: these asserts stop the build
 // instead of letting a capture carry a host pointer or relocate the wrong bytes. The numbers are the layout the walk was written against.

@@ -5,9 +5,17 @@
 // Every producer in a section uses the same type. Keep its natural alignment:
 // stronger per-global alignment or ASan redzones would insert gaps in the array.
 // Suppress only the entry's redzones; its functions and pointed-to data stay checked.
+#ifdef __APPLE__
 #define DM_REGISTER(sect, type, name, ...) \
     __attribute__((used, section("__DATA," sect), aligned(_Alignof(type)), no_sanitize("address"))) \
     static const type name = __VA_ARGS__
+#else
+// ELF (Linux, Android): a section named sect alone, a C identifier, for which the linker defines __start_<sect> and __stop_<sect> (linux/getsect_elf.c reads them).
+// retain keeps the entries through --gc-sections, as used does on Mach-O.
+#define DM_REGISTER(sect, type, name, ...) \
+    __attribute__((used, retain, section(sect), aligned(_Alignof(type)), no_sanitize("address"))) \
+    static const type name = __VA_ARGS__
+#endif
 
 // The Mach-O header of the image that holds the host: the executable in a normal build,
 // the framework or dylib when the host is linked into one. The linker defines __dso_handle

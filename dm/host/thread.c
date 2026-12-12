@@ -25,6 +25,9 @@ void guest_thread_init(void) {
     pthread_setspecific(g_keytls, own[0]); pthread_setspecific(g_keytlr, tlr);
     void **prev = pthread_getspecific(g_keyown); if (prev) own_free(prev);   // re-initialised on the same thread: free the previous set first (the new one is what the slots now point to)
     pthread_setspecific(g_keyown, own);
+#ifndef __APPLE__
+    dm_linux_tsd_check();   // the slots are static TLS here (dm.h): check this thread's, as tsd_check does the loading thread's
+#endif
 }
 // Horizon 22+ CurrentThreadHandle at TLR[0x110] (hle_thread.c's thr_t.handle, never 0: 0 is the owner word of an unlocked mutex).
 // SDK 22's InternalCriticalSection writes this word into mutexes and passes it as the owner handle to ArbitrateLock: storing thr_t.id (0x51+) instead of thr_t.handle (0x1001+)

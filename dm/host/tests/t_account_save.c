@@ -49,7 +49,12 @@ static void child_user(const char *exe, const char *mode, const char *save, cons
 static void child(const char *exe, const char *mode, const char *save) { child_user(exe, mode, save, NULL); }
 int main(int argc, char **argv) {
     if (argc != 3) {
+#ifdef __APPLE__
         char root[] = "/private/tmp/t_account_save.XXXXXX", save[1024], alt[1024]; assert(mkdtemp(root));
+#else
+        // /private/tmp is macOS's: Linux takes TMPDIR (tests/Makefile.linux sets it to the build folder)
+        char root[512], save[1024], alt[1024]; snprintf(root, sizeof root, "%s/t_account_save.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp"); assert(mkdtemp(root));
+#endif
         snprintf(save, sizeof save, "%s/save", root);
         snprintf(alt, sizeof alt, "%s/override_save", root);
         child(argv[0], "--seed", save); child(argv[0], "--restart", save); child(argv[0], "--restart", save);

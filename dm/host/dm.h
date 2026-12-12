@@ -44,6 +44,17 @@ __attribute__((weak)) void dm_log(const char *fmt, ...) {
 #endif
 #define LOG(...) dm_log("[dm] " __VA_ARGS__)
 #define die(...) do { LOG("FATAL " __VA_ARGS__); abort(); } while (0)
+// A signal handler's view of the interrupted registers, in Darwin's terms: DM_UC_SS(uc).__pc, DM_UC_NS(uc).__v, DM_UC_ES(uc).__esr. On Apple these are exactly
+// uc->uc_mcontext->__ss / __ns / __es; on Linux and Android, views of the same registers in Linux's mcontext_t (linux/dm_linux_compat.h)
+#ifdef __APPLE__
+#define DM_UC_SS(uc) uc->uc_mcontext->__ss
+#define DM_UC_NS(uc) uc->uc_mcontext->__ns
+#define DM_UC_ES(uc) uc->uc_mcontext->__es
+#else
+#define DM_UC_SS(uc) (*(struct __darwin_arm_thread_state64 *)(void *)&(uc)->uc_mcontext.regs[0])
+#define DM_UC_NS(uc) (*dm_linux_uc_ns(uc))
+#define DM_UC_ES(uc) dm_linux_uc_es(uc)
+#endif
 
 #define DM_SWITCH_ALIAS  UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
 #define DM_SWITCH2_ALIAS UINT64_C(0x2000000000)   // a Switch 2's alias region on Mac: 128 GB (holds two 60 GB reservations, e.g. Xenoblade Chronicles 2 Switch 2 Edition)
@@ -167,6 +178,22 @@ extern int g_nmod;
 static inline const char *dm_main_build(void) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return g_mod[i].build_id; return ""; }
 // Four thread-local slots: K18 = the Switch's x18, KTLS = tpidr_el0, KTLR = tpidrro_el0 (ThreadLocalRegion), KGATE = host gate entry; the actual key numbers are written into the key page by the loader
 extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
+#ifndef __APPLE__
+// Linux / Android: the C library owns tpidr_el0 and keeps no Darwin-style TSD array at tpidrro_el0, so the four slots are static TLS (initial-exec: one fixed offset from
+// tpidr_el0 in every thread, which the loader writes into the key page and the rewriter's stubs add to tpidr_el0; DM_TARGET=linux). The keys are numbers no C library hands
+// out (glibc's are below 1024, bionic's have the top bit set), and pthread_getspecific / pthread_setspecific on them reach the slots; any other key goes to the C library.
+// dm_slot is defined in linux/compat.c; index = the key's low two bits, the order of loader.c's KEY_K18, KEY_KTLS, KEY_KTLR, KEY_KGATE
+#define DM_SLOT_KEY_BASE 0x7ffffff0u
+extern __thread void *dm_slot[4] __attribute__((tls_model("initial-exec")));
+static inline void *dm_linux_getspecific(pthread_key_t k) { return ((unsigned)k & ~3u) == DM_SLOT_KEY_BASE ? dm_slot[k & 3] : (pthread_getspecific)(k); }
+static inline int dm_linux_setspecific(pthread_key_t k, const void *v) {
+    if (((unsigned)k & ~3u) == DM_SLOT_KEY_BASE) { dm_slot[k & 3] = (void *)(uintptr_t)v; return 0; }
+    return (pthread_setspecific)(k, v);
+}
+#define pthread_getspecific(k) dm_linux_getspecific(k)
+#define pthread_setspecific(k, v) dm_linux_setspecific(k, v)
+void dm_linux_tsd_check(void);   // loader.c: dies unless the slot a stub reaches at tpidr_el0 + the key page's offset is the one pthread_setspecific(g_key18) wrote, on this thread
+#endif
 
 void load_modules(const char *dir, const char **names, int n);
 const char *dm_module_dir(void);   // the folder load_modules read the modules and the rewriter's tables from (the cheat engine reads main.changed.tsv there)

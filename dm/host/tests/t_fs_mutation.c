@@ -145,7 +145,12 @@ int main(void) {
         {"nonempty directory", RMDIR, "rmdir", ENOTEMPTY, 0, "alias"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+#ifdef __APPLE__
         char root[] = "/private/tmp/t_fs_mutation.XXXXXX", save[1024], other[1024], p[1100], marker[1100], other_marker[1100];
+#else
+        // /private/tmp is macOS's: Linux takes TMPDIR (tests/Makefile.linux sets it to the build folder)
+        char root[512], save[1024], other[1024], p[1100], marker[1100], other_marker[1100]; snprintf(root, sizeof root, "%s/t_fs_mutation.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+#endif
         if (!mkdtemp(root)) abort();
         snprintf(save, sizeof save, "%s/save", root); snprintf(other, sizeof other, "%s/save-other", root);
         if (mkdir(save, 0755) || mkdir(other, 0755)) abort();
@@ -178,7 +183,12 @@ int main(void) {
         if (rm_tree(root)) abort();
     }
     {   // DeleteFile on a directory: Horizon finds no file there (PathNotFound) and the save still commits. Apple's unlink(2) answers EPERM for a directory, Linux EISDIR; nothing injected
+#ifdef __APPLE__
         char root[] = "/private/tmp/t_fs_mutation.XXXXXX", save[1024], p[1100], marker[1100];
+#else
+        // /private/tmp is macOS's: Linux takes TMPDIR (tests/Makefile.linux sets it to the build folder)
+        char root[512], save[1024], p[1100], marker[1100]; snprintf(root, sizeof root, "%s/t_fs_mutation.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+#endif
         if (!mkdtemp(root)) abort();
         snprintf(save, sizeof save, "%s/save", root); if (mkdir(save, 0755)) abort();
         snprintf(marker, sizeof marker, "%s/marker", save); put(marker, "old");

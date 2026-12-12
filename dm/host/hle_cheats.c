@@ -77,6 +77,9 @@
 // hand-made one can exhaust the arrays
 #define CHEAT_MAX 256          // cheats in one file
 #define INS_MAX  0x2000        // dwords of one cheat's program
+#ifndef __APPLE__
+#undef NAME_MAX   // glibc / bionic define the file-name limit (255) by here; the name here is this file's own
+#endif
 #define NAME_MAX 128           // characters of a [Name] / {Name} header
 #define OTHER_MAX 24           // another build's .txt files listed in the menu
 #define CAND_MAX 64            // .txt files scanned in the cheats folder and its Atmosphère tree

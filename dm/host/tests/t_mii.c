@@ -44,7 +44,12 @@ int main(void) {
     CHECK(mii_db_parse(bad, sizeof bad, c) == -2, "version 2 is refused");
 
     // Through the service calls, from a DM_SYSTEM_DIR in the build folder
+#ifdef __APPLE__
     char root[] = "build/t_mii.XXXXXX", p[256];
+#else
+    // build/ is Makefile's folder: Linux takes TMPDIR (tests/Makefile.linux sets it inside its own build folder)
+    char root[200], p[256]; snprintf(root, sizeof root, "%s/t_mii.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+#endif
     CHECK(mkdtemp(root) != NULL, "temporary folder");
     snprintf(p, sizeof p, "%s/save", root); mkdir(p, 0755); snprintf(p, sizeof p, "%s/save/8000000000000030", root); mkdir(p, 0755);
     snprintf(p, sizeof p, "%s/save/8000000000000030/MiiDatabase.dat", root);

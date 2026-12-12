@@ -57,6 +57,9 @@ static void alias_cuts(void) {
     assert(mkdtemp(dir));
     char path[256]; snprintf(path, sizeof path, "%s/test.fixups.tsv", dir);
     FILE *f = fopen(path, "w"); assert(f);
+#ifndef __APPLE__
+    fputs("# TARGET\tlinux\n", f);   // the Linux loader refuses a table rewritten for Apple
+#endif
     fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n"
           "# TEXT_END\t0x4000\n# RO_OFF\t0x4000\n# DATA_OFF\t0x4000\n"
           "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n"
@@ -89,11 +92,36 @@ static void alias_cuts(void) {
     puts("ALIAS_CUT read_layout and undo_alias_cuts (restore at 64 GB, keep on small alias / DM_KEEP_ALIAS_CUTS, mismatch abort): OK");
 }
 
+#ifndef __APPLE__
+// The Linux loader refuses a fixups table without its TARGET linux row (stubs that read tpidrro_el0) and one for another target.
+static void target_refused(const char *rows) {
+    char dir[] = "/tmp/dm_target_XXXXXX";
+    assert(mkdtemp(dir));
+    char path[256]; snprintf(path, sizeof path, "%s/test.fixups.tsv", dir);
+    FILE *f = fopen(path, "w"); assert(f);
+    fputs(rows, f); fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n", f);
+    fclose(f);
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork(); assert(pid >= 0);
+    if (!pid) { freopen("/dev/null", "w", stderr); module_t m = {0}; strcpy(m.name, "test"); read_layout(&m, dir); _exit(0); }
+    int st; assert(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st));
+    unlink(path); rmdir(dir);
+}
+static void target_rows(void) {
+    target_refused("");
+    target_refused("# TARGET\tapple\n");
+    puts("fixups TARGET row (Linux loader refuses a table without TARGET linux): OK");
+}
+#endif
+
 static void fps_cut_mode_test(void) {
     char dir[] = "/tmp/dm_fps_cut_XXXXXX";
     assert(mkdtemp(dir));
     char path[256]; snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
     FILE *f = fopen(path, "w"); assert(f);
+#ifndef __APPLE__
+    fputs("# TARGET\tlinux\n", f);   // the Linux loader refuses a table rewritten for Apple
+#endif
     fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n"
           "# TEXT_END\t0x4000\n# RO_OFF\t0x4000\n# DATA_OFF\t0x4000\n"
           "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n"
@@ -191,6 +219,9 @@ int main(void) {
     fps_40();
     fps_variable();
     alias_cuts();
+#ifndef __APPLE__
+    target_rows();
+#endif
     fps_cut_mode_test();
     rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);

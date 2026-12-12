@@ -34,6 +34,10 @@ __asm__(".text\n.p2align 2\n.globl _call_web\n_call_web:\n"
         "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n"
         "    mov sp, x3\n    blr x4\n"
         "    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n");
+#ifndef __APPLE__
+// ELF: the C name of the label above (ELF symbols take no leading underscore)
+__asm__(".globl call_web\n.set call_web, _call_web\n");
+#endif
 static _Alignas(16) uint8_t arg[ARG_SIZE], result[0x1010];
 static uint32_t end_reason;
 static const char *end_url;
@@ -45,7 +49,13 @@ static void *end_page(void *unused) {
 }
 int main(void) {
     size_t page = (size_t)getpagesize();
+#ifdef __APPLE__
     uint8_t *m = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    // The guard page plus 8 KB of stack: page * 2 covers that only with 16 KB pages, and Linux pages are 4 KB.
+    size_t map_size = page + 8192;
+    uint8_t *m = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
     assert(m != MAP_FAILED && !mprotect(m, page, PROT_NONE));
     guest_lo = (uintptr_t)m; guest_hi = guest_lo + page + 8192;
     assert(mkdtemp(root) && !setenv("DM_HTML", root, 1));
@@ -88,6 +98,10 @@ int main(void) {
     assert(!unlink(file));
     assert(call_web(result, arg, NULL, guest_hi, hle_force_h_web_Offline.fn) == RES_FAIL);
     assert(!g_web_state && !held);
+#ifdef __APPLE__
     assert(!rmdir(root) && !munmap(m, page * 2));
+#else
+    assert(!rmdir(root) && !munmap(m, map_size));
+#endif
     puts("t_web_stack: session, synchronous result and missing-page paths passed");
 }

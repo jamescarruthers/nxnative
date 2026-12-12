@@ -42,6 +42,10 @@ __asm__(".text\n.p2align 2\n.globl _call_args\n_call_args:\n"
         "    mov x0, #1\n    mov x1, #2\n    mov x2, #3\n    mov x3, #4\n    mov x4, #5\n    mov x5, #6\n    mov x6, #7\n    mov x7, #8\n"
         "    blr x16\n"
         "    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n");
+#ifndef __APPLE__
+// ELF: the C name of the label above (ELF symbols take no leading underscore)
+__asm__(".globl call_args\n.set call_args, _call_args\n");
+#endif
 
 // call_on(a, b, d, top, fn): calls fn(a, b, d) with sp = top (0: on this stack) and x17 left as garbage; _call_on_site is the return address the call leaves, the "game's call site"
 uint64_t call_on(uint64_t a, uint64_t b, double d, uintptr_t top, const void *fn);
@@ -53,6 +57,10 @@ __asm__(".text\n.p2align 2\n.globl _call_on\n_call_on:\n"
         "    blr x3\n"
         ".globl _call_on_site\n_call_on_site:\n"
         "    mov sp, x29\n    ldp x29, x30, [sp], #16\n    ret\n");
+#ifndef __APPLE__
+// ELF: the C name of the label above (ELF symbols take no leading underscore)
+__asm__(".globl call_on\n.set call_on, _call_on\n.globl call_on_site\n.set call_on_site, _call_on_site\n");
+#endif
 
 static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)

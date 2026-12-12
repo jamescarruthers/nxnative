@@ -178,7 +178,12 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+#ifdef __APPLE__
     char root[] = "/private/tmp/t_account.XXXXXX", save[1024], path[1100]; assert(mkdtemp(root));
+#else
+    // /private/tmp is macOS's: Linux takes TMPDIR (tests/Makefile.linux sets it to the build folder)
+    char root[512], save[1024], path[1100]; snprintf(root, sizeof root, "%s/t_account.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp"); assert(mkdtemp(root));
+#endif
     snprintf(save, sizeof save, "%s/save", root); setenv("DM_SAVE", save, 1);
     Uid out, list[8]; UserHandle h, other; int n;
     assert(h_acc_ListOpen(&n, list, 8) == RES_OK && n == 0);

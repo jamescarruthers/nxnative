@@ -1,0 +1,23 @@
+# The third-party code in the APK's native libraries (libdmhost.so, libdmapp.so), for make_notices.py, which writes assets/THIRD_PARTY_NOTICES.txt from it (README.md, "Licence notices").
+# One row per component, tab-separated:
+#   component  version  licence  texts  source  upstream  covers  note
+# texts    the licence files, comma-separated, relative to the repository root, copied whole. path#header takes the first /* */ comment of a source file instead (its licence header)
+# source   where the code is in this repository (a folder or files); "-" for code that is not in it (the NDK's runtime)
+# upstream where it came from
+# covers   the dm/third_party folders this row answers for: make_notices.py fails when dm/host/Makefile.linux or the app's native/Makefile names a dm/third_party folder that no row covers,
+#          or when a row's folder or text is missing. "-" for code outside dm/third_party
+# note     a sentence printed with the entry, or "-"
+# Keep the project's own row first.
+nxnative	-	MIT	LICENSE	the source repository this app was built from	-	-	-
+libvpx (VP9 decoder)	v1.17.0	BSD-3-Clause, with a patent grant	dm/third_party/libvpx/LICENSE,dm/third_party/libvpx/PATENTS	dm/third_party/libvpx	https://chromium.googlesource.com/webm/libvpx	libvpx	-
+dav1d (AV1 decoder)	1.5.4	BSD-2-Clause	dm/third_party/dav1d/COPYING	dm/third_party/dav1d	https://code.videolan.org/videolan/dav1d	dav1d	-
+Opus (decoder)	1.5.2	BSD-3-Clause	dm/third_party/opus/COPYING	dm/third_party/opus	https://gitlab.xiph.org/xiph/opus	opus	-
+Fraunhofer FDK AAC Codec Library for Android (decoder)	v3.0.0	Fraunhofer FDK AAC licence (complete text below)	dm/third_party/fdk-aac/NOTICE	dm/third_party/fdk-aac	https://github.com/mstorsjo/fdk-aac	fdk-aac	The complete source code of the library as built into this app (unmodified, a subset of upstream v3.0.0) is in dm/third_party/fdk-aac of the source repository this app was built from, free of charge, and upstream at https://github.com/mstorsjo/fdk-aac. This licence grants no patent licence (section 3).
+Mbed TLS	3.6.8	Apache-2.0 (offered as Apache-2.0 or GPL-2.0-or-later; taken under Apache-2.0). Upstream has no NOTICE file	dm/third_party/mbedtls/LICENSE	dm/third_party/mbedtls	https://github.com/Mbed-TLS/mbedtls	mbedtls	-
+stb_vorbis	1.22	MIT or public domain	dm/third_party/stb_vorbis/LICENSE	dm/third_party/stb_vorbis	https://github.com/nothings/stb	stb_vorbis	-
+Vulkan-Headers	1.4.363	Apache-2.0 or MIT	dm/third_party/vulkan-headers/LICENSE.md,dm/third_party/vulkan-headers/LICENSES/Apache-2.0.txt,dm/third_party/vulkan-headers/LICENSES/MIT.txt	dm/third_party/vulkan-headers	https://github.com/KhronosGroup/Vulkan-Headers	vulkan-headers	-
+nvn.h (NVN types)	-	MIT	dm/gfx/nvn/include/nvn.h#header	dm/gfx/nvn/include/nvn.h	-	-	-
+deko3d (texture layout size algorithm, ported into dm/gfx/nvn/nvn_tex.c)	-	Zlib	dm/third_party/deko3d/LICENSE	dm/gfx/nvn/nvn_tex.c	https://github.com/devkitPro/deko3d	deko3d	-
+MacNativeGames (parts of dm/gfx/nvn/nvn_tex.c)	-	MIT	dm/third_party/macnativegames/LICENSE	dm/gfx/nvn/nvn_tex.c	https://github.com/ly05010419/MacNativeGames	macnativegames	-
+Android NDK r27c: bionic's C runtime start-up objects (crtbegin, crtend), linked into both libraries	r27c	BSD-2-Clause and Apache-2.0 (The Android Open Source Project): the entries of the NDK's sysroot NOTICE for these files	dm/android/app/notices/ndk_bionic_crt.txt	-	https://android.googlesource.com/platform/bionic	-	-
+Android NDK r27c: LLVM compiler-rt builtins (libclang_rt.builtins), linked into libdmhost.so	r27c	Apache-2.0 with LLVM Exceptions (the exception lets object code compiled from it be redistributed without its notice conditions; the text is included for information): the first section of the NDK toolchain's NOTICE	dm/android/app/notices/ndk_llvm.txt	-	https://github.com/llvm/llvm-project	-	-

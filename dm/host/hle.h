@@ -72,6 +72,7 @@ typedef struct { const char *name; void *fn; const char *why; const char *to; } 
 #define HLE_STR(x) HLE_STR_(x)
 #define HLE_STR_(x) #x
 // Past 8 parameters the stub enters at dm_bigstack_enter_n with x17 = the bytes of stack arguments the caller passes: 8 per parameter past the eighth, rounded up to 16 (hle_bigstack.c copies them to the host stack)
+#ifdef __APPLE__
 #define HLE_FORCE(mangled, why, ret, cname, ...)                                                   \
     _Static_assert(HLE_NARG(__VA_ARGS__) <= 16, #cname ": more parameters than the big-stack entry carries over (hle.h)"); \
     static ret cname(__VA_ARGS__) __attribute__((used));                                          \
@@ -82,6 +83,19 @@ typedef struct { const char *name; void *fn; const char *why; const char *to; } 
             "    b _dm_bigstack_enter_n\n.else\n    b _dm_bigstack_enter\n.endif\n");           \
     DM_REGISTER("swforce", hle_force_ent, hle_force_##cname, {mangled, (void *)(uintptr_t)cname##_bs, why}); \
     static ret cname(__VA_ARGS__)
+#else
+// ELF (Linux, Android): the same stub in ELF assembly (no leading underscore, :lo12: for the low bits, a local function symbol)
+#define HLE_FORCE(mangled, why, ret, cname, ...)                                                   \
+    _Static_assert(HLE_NARG(__VA_ARGS__) <= 16, #cname ": more parameters than the big-stack entry carries over (hle.h)"); \
+    static ret cname(__VA_ARGS__) __attribute__((used));                                          \
+    extern const char cname##_bs[];                                                               \
+    __asm__(".text\n.p2align 2\n.type " #cname "_bs, %function\n" #cname "_bs:\n" \
+            "    adrp x16, " #cname "\n    add x16, x16, :lo12:" #cname "\n"                    \
+            ".if " HLE_STR(HLE_NARG(__VA_ARGS__)) " > 8\n    mov x17, #(((" HLE_STR(HLE_NARG(__VA_ARGS__)) " - 8) * 8 + 15) & ~15)\n" \
+            "    b dm_bigstack_enter_n\n.else\n    b dm_bigstack_enter\n.endif\n");             \
+    DM_REGISTER("swforce", hle_force_ent, hle_force_##cname, {mangled, (void *)(uintptr_t)cname##_bs, why}); \
+    static ret cname(__VA_ARGS__)
+#endif
 // Same as above, but the implementation runs on the caller's stack. Only for a take-over that runs the game's own code (an NRO's init and fini, a JIT plugin): that code's stack
 // use is the game's, sized for the thread's own stack (which can be larger than the 512 KB host stack), and it may switch stacks itself (a coroutine), which would reuse the
 // host stack the take-over is on. A short call into the SDK (fs::IsMounted, the audio renderer's command generation) is no reason. Say why beside it

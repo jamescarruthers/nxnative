@@ -206,6 +206,22 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Check:** `make -C dm/host/tests GAME=<id> stall-log watch-sample`: verifies `DM_STALL_LOG` parsing, focus/pause hold-off and resume reset, per-frame deduplication, 4-dump cap, lazy thread start, and live non-killing dump invocation.
 - **Found on:** asked for in [issue #2886](https://github.com/seedds/nxnative/issues/2886) (from kencalx's NX18 iPhone freeze diagnostics) and seen in silent iPhone freezes such as [#2098](https://github.com/seedds/nxnative/issues/2098); host-level across all games.
 
+### Time-constraint threads as SCHED_DEADLINE on Linux
+
+- **Symptom:** on a Linux host allowed the deadline policy (root, or `CAP_SYS_NICE`), the process aborts the first time a thread with the time-constraint policy (the audio renderer's, the NVN layer's) starts a thread: a bare `SIGABRT` from the timer start of `linux/dispatch.c`, or `[dm] FATAL dispatch: cannot start a worker for <queue>`. Without that privilege, as in an Android app, the policy is refused instead: `[RED] audren: render thread time-constraint policy (requested period 5 ms, computation 1 ms) failed to set; keeping default policy (5)` and `[nvn] <thread> time-constraint policy (…) failed to set`.
+- **Cause:** the Linux `thread_policy_set` (`linux/compat.c`) maps Mach's `THREAD_TIME_CONSTRAINT_POLICY` to `SCHED_DEADLINE` (runtime, deadline and period from computation, constraint and period). The kernel refuses `clone` from a deadline thread (`EAGAIN`) unless the policy was set with `SCHED_FLAG_RESET_ON_FORK`, and these threads create threads: `dispatch_after` starts the timer thread on first use, and a queue starts its worker. Setting the policy needs `CAP_SYS_NICE`.
+- **Fix:** `thread_policy_set` sets `SCHED_FLAG_RESET_ON_FORK` (a child starts with the normal policy). An unprivileged process keeps the normal policy and the callers' `[RED]` lines report it; what a phone's scheduler gives these threads instead is open.
+- **Check:** none: the unit tests run as whatever user runs them, and nothing asserts the policy.
+- **Found on:** the Android port (no game yet): a Linux run as root, before the flag was set (commit `5a44e57`).
+
+### BTI landing pads on the host's gate stubs
+
+- **Symptom:** on an arm64 Linux or Android host built with branch protection (`-mbranch-protection=standard` or `bti`) on a CPU with BTI, `CRASH sig=4` (`SIGILL`) at the first instruction of an `_unimpl_stubs` or `_dm_gate_stubs` entry or of `_dm_thread_enter`, the first time one is entered.
+- **Cause:** the code of an ELF object whose property note marks it BTI-compatible is mapped as guarded pages, and an indirect branch into a guarded page must land on a `bti` instruction. These three are entered only by indirect branches: guest code reaches an import's stub through its address and the gate stubs through the gate block's `blr`, and the host calls `_dm_thread_enter` through a pointer.
+- **Fix:** on non-Apple targets `entry.S` starts each `_unimpl_stubs` entry and `_dm_gate_stubs` entry with `bti c`, then branches to a second table (`_unimpl_stubs_2`, `_dm_gate_stubs_2`) that holds the original body, so the 8- and 16-byte strides `hle.c` and `thread.c` count with stay the same; `_dm_thread_enter` starts with `bti c` too. `bti c` accepts both `br` and `blr` from an unguarded page. The game's pages are mapped without `PROT_BTI` (`image_mmap`, `loader.c`): its code has no landing pads. `entry.S` emits the BTI / PAC property note only when the compiler is asked for branch protection; `Makefile.linux` does not ask, so today the pads run as no-ops.
+- **Check:** `t_loader_linux` checks that the stubs start with landing pads at unchanged strides and that the image's code pages are not guarded.
+- **Found on:** the Android port (no game yet); not seen in a run, since no build here enables branch protection.
+
 ## Synchronization and address arbitration
 
 ### Wakes signalled after the scheduler lock is let go

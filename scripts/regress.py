@@ -1044,7 +1044,7 @@ def modules_for(tree, g, rewrite, jobs):
     except ImportError:
         cs_ver = 'missing'
     meta = json.dumps({'rev': rewriter_key(tree), 'modules': list(src), 'nro': has_nro, 'capstone': cs_ver,
-                       'env': {k: mods.get(k) for k in ('DM_GAME', 'DM_PATCH_FRONT')}, 'profile': own,
+                       'env': {k: mods.get(k) for k in ('DM_GAME', 'DM_PATCH_FRONT', 'DM_TARGET')}, 'profile': own,
                        'extra_patches': [f'{p.parent.name}/{p.name}' for p in extra_patches]}, sort_keys=True).encode()
     key = digest(extra_patches + list(src.values()) + ([nro] if has_nro else []), meta)[:16]
     dst = game_root(g) / 'patched' / key / g.patched.name

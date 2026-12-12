@@ -15,7 +15,11 @@
 #include <mach/mach.h>
 #include <mach/vm_param.h>
 #include <TargetConditionals.h>
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>   // the volume's free space with what the system can purge (guest_file_free_important)
+#else
+#include <sys/statvfs.h>   // guest_file_free_important
+#endif
 #if TARGET_OS_IPHONE
 #include <os/proc.h>   // os_proc_available_memory
 #endif
@@ -95,6 +99,11 @@ static size_t g_gf_chunk_pref;     // DM_GUEST_FILE_CHUNK (default 1G)
 static uint64_t g_gf_min_free;     // DM_GUEST_FILE_MIN_FREE in bytes: the free space on the files' disk, less what the dirty pages may still take, under which the game is stopped; 0 = never
 static int g_gf_punch = 1;         // DM_GUEST_FILE_PUNCH=0: what the game gives back keeps its disk blocks (only PROT_NONE), as before
 static _Atomic uint64_t g_gf_punched;   // bytes given back as holes (guest_file_punch)
+#ifdef __linux__
+// Linux / Android: the memfd under the whole guest block when it is not in files (guest_memfd_init), -1 when the block stayed anonymous. Linux aliases only shared memory
+// (include/mach/mach.h vm_remap): the graphics layer's virtual memory pools map the game's physical pages a second time, and the probe's write watch maps a heap page twice
+static int g_as_fd = -1;
+#endif
 
 // Give the files' blocks under [lo, hi) (whole host pages, inside the block) back to the disk with F_PUNCHHOLE. Over a mapped range it also drops the pages, written out or still dirty, and they read 0
 // again (measured on the Mac: a 64 MB shared mapping, half written out: blocks 32 MB → 16 MB after punching a written and a dirty quarter, both read 0, and a later msync writes nothing for them). A
@@ -191,6 +200,7 @@ static void guest_file_sweep(void);
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
 // The query asks the system's cache-delete service: 4-65 ms on the Mac, where it gave 14.73 GB for 14.71 of f_bavail (little is purgeable there). -1 when it fails
 static char g_gf_dir[1024];
+#ifdef __APPLE__
 static double guest_file_free_important(void) {
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)g_gf_dir, (CFIndex)strlen(g_gf_dir), true);   // a new URL each time: one caches the values it gave
     double r = -1; int64_t x; CFTypeRef v = NULL;
@@ -201,6 +211,13 @@ static double guest_file_free_important(void) {
     }
     CFRelease(u); return r;
 }
+#else
+// Linux / Android: no purgeable space to count (no cache-delete service), so the free space an unprivileged process may take: f_bavail
+static double guest_file_free_important(void) {
+    struct statvfs v;
+    return statvfs(g_gf_dir, &v) ? -1 : (double)v.f_bavail * (double)v.f_frsize;
+}
+#endif
 // Every second the room left on the files' disk (they all lie on one volume): its free space less what the files' dirty pages may take when the kernel writes them out. Under
 // DM_GUEST_FILE_MIN_FREE (default 2G) the game is stopped (exit code 87; the memory watchdog's is 86, hle_nvn.c), before a full disk leaves the kernel no room to write the guest's pages out.
 // What a full disk does, measured on the Mac (an APFS image of 300 MB, 600 MB of a shared file mapping written): msync returns 0 with 291 MB written, the other 309 MB stay dirty in memory
@@ -371,8 +388,23 @@ static int guest_files_map_range(const char *tag, uint8_t *base, size_t total, i
         else if (mmap(at, sz, prot, MAP_SHARED | MAP_FIXED, fds[k], 0) != at) { snprintf(why, nwhy, "cannot map file %d, errno %d", k, errno); ok = 0; }
         else mapped += sz;
     }
+#ifdef __linux__
+    // Linux / Android: each file's range is registered (dm_linux_vm_share), so mach_vm_remap maps the file itself to alias it
+    for (int k = 0; ok && k < n; k++) {
+        size_t sz = k == n - 1 ? total - (size_t)k * chunk : chunk;
+        if (dm_linux_vm_share(base + (size_t)k * chunk, sz, fds[k], 0)) LOG("[RED] [mem] guest file %d: not registered for aliasing (errno %d): an alias of it needs mremap", k, errno);
+    }
+#endif
     if (ok) return 1;
     for (int k = 0; k < made; k++) close(fds[k]);
+#ifdef __linux__
+    // Linux / Android: a range that was a registered memfd's (a module's .bss inside its image, loader.c) gets that memfd back rather than anonymous memory, so it can still be aliased
+    { uint64_t off = 0; int sfd = mapped ? dm_linux_vm_share_fd(base, &off) : -1;
+      if (sfd >= 0) {
+          if (mmap(base, mapped, prot, MAP_SHARED | MAP_FIXED, sfd, (off_t)off) != base) die("restore the memfd range after DM_GUEST_FILE failure (errno %d)", errno);
+          return 0;
+      } }
+#endif
     if (mapped && mmap(base, mapped, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != base)
         die("restore anonymous range after DM_GUEST_FILE failure (errno %d)", errno);
     return 0;
@@ -424,6 +456,9 @@ static void guest_file_bss_untrack(void *base) {
     pthread_mutex_lock(&g_gf_bss_mu);
     int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
     for (int i = 0; i < nb; i++) if (g_gf_bss[i].base == (uint8_t *)base) {
+#ifdef __linux__
+        dm_linux_vm_unshare(g_gf_bss[i].base, g_gf_bss[i].size);
+#endif
         for (int k = 0; k < g_gf_bss[i].nfds; k++) close(g_gf_bss[i].fds[k]);
         free(g_gf_bss[i].fds);
         for (int j = i + 1; j < nb; j++) g_gf_bss[j - 1] = g_gf_bss[j];
@@ -448,9 +483,36 @@ static void guest_file_init(void) {
     // The files take up to what the game touches, at most about its memory pool while what it gives back is punched out
     if (g_gf_min_free && most < DM_GAME_APP_POOL + g_gf_min_free)
         LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", DM_GAME_APP_POOL / G, most / G, g_gf_min_free / G);
+#ifdef __linux__
+    // Linux / Android: the local file systems with sparse files and hole punching (an app's data on Android is on f2fs or ext4)
+    static const char *const sparse_fs[] = {"ext4", "f2fs", "btrfs", "xfs", "tmpfs"};
+    int sparse = 0;
+    for (size_t i = 0; i < sizeof sparse_fs / sizeof *sparse_fs; i++) sparse |= !strcmp(fs.f_fstypename, sparse_fs[i]);
+    if (!sparse || !(fs.f_flags & MNT_LOCAL))
+        LOG("[RED] [mem] guest file: on a %s volume, not a local ext4, f2fs, btrfs, xfs or tmpfs one, where it may not be sparse, or be slow", fs.f_fstypename);
+#else
     if (strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL)) LOG("[RED] [mem] guest file: not on a local APFS volume, where it may not be sparse, or be slow");
+#endif
 }
 
+#ifdef __linux__
+// Linux / Android: the guest block on one memfd as large as the block (sparse: only what the game touches takes memory), mapped shared over the reservation, inaccessible until
+// the game opens it, when the guest is not in files. Anonymous memory cannot be aliased on Linux (include/mach/mach.h vm_remap); a memfd's pages are mapped again from it.
+// What the game gives back is punched out of the file (guest_release). The block stays anonymous, with a [RED] line, when the memfd cannot be made or mapped
+static void guest_memfd_init(void) {
+    if (g_gf_n) return;   // in files (guest_file_init): they are registered already
+    int fd = dm_linux_memfd("dm-guest", g_reserve);
+    if (fd < 0) { LOG("[RED] [mem] guest memory: anonymous, not on a memfd (errno %d): nothing can alias it (virtual memory pools, the write watch)", errno); return; }
+    if (mmap(g_as, g_reserve, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) != g_as) {
+        int e = errno; close(fd);
+        if (mmap(g_as, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != g_as) die("restore the anonymous guest block after the memfd failed (errno %d)", errno);
+        LOG("[RED] [mem] guest memory: anonymous, the memfd could not be mapped (errno %d): nothing can alias it (virtual memory pools, the write watch)", e);
+        return;
+    }
+    if (dm_linux_vm_share(g_as, g_reserve, fd, 0)) LOG("[RED] [mem] guest memory: the memfd is not registered for aliasing (errno %d): an alias of it needs mremap", errno);
+    g_as_fd = fd;
+}
+#endif
 static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
 
@@ -471,6 +533,22 @@ static int ios_stack_expand_allowed(const char *stack_env, size_t base_stack) {
     return !(stack_env && *stack_env) && base_stack < DM_SWITCH_STACK;
 }
 
+#ifdef __linux__
+// Linux / Android: a reservation without an address goes near the top of the address space, under the stack (about 2^47 on a 48-bit arm64 kernel), far past the 39 bits a
+// Switch's addresses fit in and a game's pointer packing may assume (the Mac's mmap fills from low addresses: the block lands under 2^40 there). So the lowest free place
+// from 4 GiB up, in 1 GiB steps, below 2^39 (MAP_FIXED_NOREPLACE: Linux 4.17; an older kernel takes the address as a hint and may give another, which is given back);
+// anywhere when no such place is free, as before. On a 39-bit Android kernel every address is under 2^39 anyway
+static void *reserve_low(size_t len) {
+    const uint64_t G = UINT64_C(1) << 30, top = UINT64_C(1) << 39;
+    for (uint64_t at = 4 * G; len <= top && at <= top - len; at += G) {
+        void *p = mmap((void *)(uintptr_t)at, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == (void *)(uintptr_t)at) return p;
+        if (p != MAP_FAILED) { munmap(p, len); continue; }
+        if (errno != EEXIST) break;   // ENOMEM: no room of that size at all; anything else: the flag is refused
+    }
+    return mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
+#endif
 static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t base_alias, size_t padding,
                                  int expand_stack, int expand_alias, size_t *stack_out, size_t *alias_out) {
     size_t want_stack = expand_stack && base_stack < DM_SWITCH_STACK ? DM_SWITCH_STACK : base_stack;
@@ -498,7 +576,11 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
         die("guest address-space reservation is too large");
     *stack_out = base_stack;
     *alias_out = base_alias;
+#ifdef __linux__
+    return reserve_low(stack_offset + base_stack + base_alias + padding);
+#else
     return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
 }
 
 static void mem_init_once(void) {
@@ -543,6 +625,9 @@ static void mem_init_once(void) {
         g_as += before;
     }
     guest_file_init();
+#ifdef __linux__
+    guest_memfd_init();
+#endif
     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.
     // The alias region is last because a Switch's addresses stay below 2^39 and a 64 GB alias region cannot: macOS 27 reserves 0x1000000000-0x7000000000, which leaves exactly 64 GB below
     // 2^39, some of it taken by its own reservations at random addresses, and the block is larger than 64 GB. So the block crosses 2^39, at a place that changes per launch (docs/reference/memory.md,
@@ -904,6 +989,22 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
         else if (g_gf_punch) { size_t pg = (size_t)getpagesize(); for (uint64_t h = (lo - (uintptr_t)g_alias) / pg, e = (hi - (uintptr_t)g_alias) / pg; h < e; h++) g_alias_rel[h >> 6] |= UINT64_C(1) << (h & 63); }
         return 0;
     }
+#ifdef __linux__
+    // Linux / Android: the block's memfd (guest_memfd_init). A fresh inaccessible mapping of the same file range, then the range punched out of the file: the pages are
+    // freed and read 0 when the game opens the range again, here and in any alias of them (an anonymous mapping over the range would leave the file's pages in it and
+    // make the range unaliasable). The fallbacks keep the old bytes, as below
+    if (g_as_fd >= 0) {
+        off_t off = (off_t)(lo - (uintptr_t)g_as);
+        if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_SHARED | MAP_FIXED, g_as_fd, off) != MAP_FAILED) {
+            if (!fallocate(g_as_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, (off_t)(hi - lo))) return 1;
+            static _Atomic int npunch; if (atomic_fetch_add(&npunch, 1) < 8) LOG("[RED] guest memory %#lx+%#lx not punched out of its memfd (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), errno);
+            return 0;
+        }
+        static _Atomic int nmap; if (atomic_fetch_add(&nmap, 1) < 8) LOG("[RED] guest memory %#lx+%#lx not given back (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), errno);
+        if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
+        return 0;
+    }
+#endif
     if (mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) return 1;
     static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) LOG("[RED] guest memory %#lx+%#lx not given back (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), errno);
     if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);

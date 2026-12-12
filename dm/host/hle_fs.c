@@ -1749,6 +1749,9 @@ static int vf_base_has_loose(const romfs_img *img, const char *mnt_dir, const ch
     return root_path(mnt_dir, full, hp, sizeof hp) && !access(hp, F_OK);
 }
 typedef struct { uint32_t eidx; char *path; uint64_t n; } vf_member;
+#ifndef __APPLE__
+static int vf_member_cmp(const void *a, const void *b) { uint32_t x = ((const vf_member *)a)->eidx, y = ((const vf_member *)b)->eidx; return (x > y) - (x < y); }
+#endif
 static void vf_members_free(vf_member *mem, int nmem) {
     for (int i = 0; i < nmem; i++) free(mem[i].path);
     free(mem);
@@ -1843,6 +1846,11 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
         fts_close(f);
     }
     free(taken);
+#ifndef __APPLE__
+    // fts_read gives a folder's entries in directory order, which is the file system's: APFS lists ab before D/EF, ext4 and f2fs in hash order. The members are packed
+    // in the order of the archive's own entries instead, so the virtual archive's layout does not depend on the file system (each entry is taken once: taken[] above)
+    if (nmem > 1) qsort(mem, (size_t)nmem, sizeof *mem, vf_member_cmp);
+#endif
     if (nloose && g_flag.fs) LOG("fs archive %s:%s: %d file%s of the mod folders not in this archive (first: %s; another archive or the RomFS may have %s)",
                                  mnt_name, arh_rest, nloose, nloose == 1 ? "" : "s", first_loose, nloose == 1 ? "it" : "them");
     if (oom || !nmem) {

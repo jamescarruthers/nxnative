@@ -14,6 +14,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <mach/mach.h>   // the compat layer's (linux/include): dm_linux_memfd, dm_linux_vm_share
+#endif
 
 typedef struct { uint64_t offset, size; } jit_range;   // nn::jit::CodeRange: offset and size in the code (rx) or data (ro) memory
 // The plugin's view of its memory (the JITConfiguration yuzu names): the game's code and data memory, the transfer memory, and the service's own mappings of the first two.
@@ -30,6 +33,9 @@ typedef struct {
     uint64_t (*ctl)(int *ret, jit_config *cfg, uint64_t cmd, const void *in, size_t in_size, void *out, size_t out_size);
     pthread_mutex_t mu;   // one request at a time, as the service's session serves them
     uint64_t ncalls[8], nbytes[8], ns[8];   // GenerateCode per command (0-7)
+#ifdef __linux__
+    uint64_t rw;   // Linux / Android: the code memory's writable view, the plugin's sys_rx (CreateJitEnvironment); 0 when served from a capture
+#endif
 } jit_env;
 
 static int jit_log_all(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_JIT_LOG"); v = e && atoi(e); } return v; }
@@ -62,6 +68,9 @@ static jit_env *g_jit_env;
 static int host_addr(uint64_t v) {
     jit_env *e = g_jit_env;
     if (e && ((v >= e->rx && v - e->rx < e->rx_size) || (v >= e->ro && v - e->ro < e->ro_size) || (v >= e->cfg.tmem.offset && v - e->cfg.tmem.offset < e->cfg.tmem.size))) return 1;
+#ifdef __linux__
+    if (e && e->rw && v >= e->rw && v - e->rw < e->rx_size) return 1;
+#endif
     return module_of((void *)(uintptr_t)v) || dm_guest_as_contains((uintptr_t)v);
 }
 // The input's part of the key: its SHA-256 up to 1 MB (Super Mario 64's command 4: the block's MIPS words). A larger input is the bulk request at boot (command 3: the N64 state with
@@ -242,6 +251,19 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
     uint8_t *rx = NULL;
 #if TARGET_OS_IPHONE
     die("jit::CreateJitEnvironment: iOS runs no code generated at run time");
+#elif defined(__linux__)
+    // Linux / Android: no MAP_JIT (one mapping whose writability is per thread). Horizon gives the plugin, in the service's process, its own writable view of the code memory (sys_rx,
+    // where it writes) and the game a read + execute one (user_rx, what the code it writes is handed: Control(0)); a memfd mapped twice is that layout: the plugin writes through the
+    // read-write view, the game runs the read + execute one, and no page is ever writable and executable at once (which W^X kernels and PR_SET_MDWE refuse). New code is made
+    // visible by invalidating the read + execute addresses after GenerateCode (data caches are physically tagged: cleaning by either address cleans the same lines)
+    int jfd = dm_linux_memfd("dm-jit", rx_size);
+    if (jfd < 0) die("jit: memfd for %#llx bytes of code memory (errno %d)", (unsigned long long)rx_size, errno);
+    rx = mmap(NULL, rx_size, PROT_READ | PROT_EXEC, MAP_SHARED, jfd, 0);
+    if (rx == MAP_FAILED) die("jit: read + execute view of %#llx bytes of code memory (errno %d)", (unsigned long long)rx_size, errno);
+    uint8_t *rw = mmap(NULL, rx_size, PROT_READ | PROT_WRITE, MAP_SHARED, jfd, 0);
+    if (rw == MAP_FAILED) die("jit: writable view of %#llx bytes of code memory (errno %d)", (unsigned long long)rx_size, errno);
+    if (dm_linux_vm_share(rx, rx_size, jfd, 0)) LOG("[RED] jit: the code memory's memfd is not registered for aliasing (errno %d)", errno);
+    close(jfd);
 #else
     rx = mmap(NULL, rx_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (rx == MAP_FAILED) die("jit: MAP_JIT mapping of %#llx bytes failed", (unsigned long long)rx_size);
@@ -251,6 +273,9 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
     e->rx = (uint64_t)rx; e->rx_size = rx_size; e->ro = (uint64_t)ro; e->ro_size = ro_size;
     // On Horizon the work buffer's code and data parts become code memory the game no longer reaches, and the transfer memory part the plugin's state
     e->cfg = (jit_config){{e->rx, rx_size}, {e->ro, ro_size}, {(uint64_t)(work + rx_size + ro_size), tmem_size}, {e->rx, rx_size}, {e->ro, ro_size}};
+#ifdef __linux__
+    e->rw = (uint64_t)rw; e->cfg.sys_rx.offset = e->rw;   // the plugin writes through its own view, as on Horizon
+#endif
     nro_load_alone(m);
     // As the service loads a plugin (yuzu LoadPlugin): its _init, GetVersion (1), ResolveBasicSymbols, SetupDiagnostics (off), Configure, OnPrepared
     void *gv = module_sym(m, "nnjitpluginGetVersion"), *rb = module_sym(m, "nnjitpluginResolveBasicSymbols"), *sd = module_sym(m, "nnjitpluginSetupDiagnostics"),
@@ -267,8 +292,13 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
     ((void (*)(uint32_t *))cf)(&flags);
     ((void (*)(jit_config *))op)(&e->cfg);
     *out = e; g_jit_env = e;
+#ifdef __linux__
+    LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (a memfd, written through %p), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
+        m->name, hx, n, rx, (unsigned long long)rx_size, rw, ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
+#else
     LOG("jit::CreateJitEnvironment: plugin %s (SHA-256 %s…, %u bytes) loaded; code memory %p + %#llx (MAP_JIT), data memory %p + %#llx, plugin state %p + %#llx (the work buffer's last part)",
         m->name, hx, n, rx, (unsigned long long)rx_size, ro, (unsigned long long)ro_size, (void *)e->cfg.tmem.offset, (unsigned long long)tmem_size);
+#endif
     return 0;
 }
 
@@ -280,6 +310,9 @@ HLE_FORCE_DIRECT("_ZN2nn3jit21DestroyJitEnvironmentENS0_9JitHandleE", "unload th
         if (e->plugin->fini) ((void (*)(void))(e->plugin->base + e->plugin->fini))();
         nro_unload_alone(e->plugin);   // the loader's: under its locks, with its check of stacks borrowing the plugin's data
         munmap((void *)e->rx, e->rx_size);
+#ifdef __linux__
+        dm_linux_vm_unshare((void *)e->rx, e->rx_size); munmap((void *)e->rw, e->rx_size);
+#endif
     }   // a served image stays mapped in the layout
     munmap((void *)e->ro, e->ro_size); if (g_jit_env == e) g_jit_env = NULL;
     pthread_mutex_destroy(&e->mu); free(e);
@@ -359,11 +392,15 @@ HLE_FORCE_DIRECT("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPK
     uint64_t t0 = now_ns();
     pthread_mutex_lock(&e->mu);
 #if !TARGET_OS_IPHONE
+#ifndef __linux__
     pthread_jit_write_protect_np(0);
+#endif
 #endif
     uint64_t w = e->gen(&ret, &o0, &o1, &e->cfg, cmd, in, in_size, c0_in, c1_in, d32, data_size, out, out_size);
 #if !TARGET_OS_IPHONE
+#ifndef __linux__
     pthread_jit_write_protect_np(1);
+#endif
 #endif
     if (!w && !ret && o0.size) {
         if (!range_ok(&o0, e->rx_size)) die("jit::GenerateCode: the plugin returned code range %#llx + %#llx beyond the code memory", (unsigned long long)o0.offset, (unsigned long long)o0.size);

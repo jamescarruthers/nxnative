@@ -21,6 +21,24 @@ static int memory_getpagesize(void) {
     return getpagesize();
 #endif
 }
+#if defined(TEST_PAGE_16K) && defined(__linux__)
+// 16 KiB pages faked on a 4 KiB Linux host (an Apple silicon host's pages are 16 KiB): mincore writes one byte per real page, so a vector sized by the faked page
+// (hle_svc.c's guest_file_dirty, lazy_commit below) would overflow. Ask at the real page size and report a faked page resident when any of its real pages is
+static int memory_mincore(void *addr, size_t size, char *vec) {
+    size_t real = (size_t)getpagesize(), fake = 0x4000, n = (size + real - 1) / real, ratio = fake / real;
+    char *v = malloc(n ? n : 1); if (!v) return -1;
+    int r = mincore(addr, size, v);   // the compat layer's mincore (dm_linux_compat.h), Darwin's char vector
+    if (!r) for (size_t i = 0; i < n; i += ratio) {
+        char any = 0;
+        for (size_t j = i; j < i + ratio && j < n; ++j) any |= v[j];
+        vec[i / ratio] = any;
+    }
+    free(v);
+    return r;
+}
+#undef mincore
+#define mincore memory_mincore
+#endif
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
@@ -379,7 +397,12 @@ static void ownership(void) {
     assert(!pages(0, alias, P) && !pages(1, alias, P));
     assert(*(uint8_t *)(alias + P) == 0x34);
     memset((void *)(stack + P), 0x76, 2 * P);
+#ifdef __linux__
+    // The read-only page must hold the copy-back's destination, alias + P: the page at alias on 16 KiB pages, the next one on Linux's 4 KiB pages
+    readonly_base = (alias + P) & ~(uintptr_t)(memory_getpagesize() - 1); readonly_size = memory_getpagesize();
+#else
     readonly_base = alias; readonly_size = memory_getpagesize();
+#endif
     assert(!mprotect((void *)readonly_base, readonly_size, PROT_READ));
     assert(!unmap(stack + P, alias + P, 2 * P) && !readonly_size);
     for (size_t i = P; i < 3 * P; ++i) assert(((uint8_t *)alias)[i] == 0x76);
@@ -571,7 +594,12 @@ static void lazy_commit(void) {
     assert(!mincore((void *)alias, n, resident));
     size_t count = 0;
     for (size_t i = 0; i < n / pg; ++i) count += !!(resident[i] & MINCORE_INCORE);
+#ifdef __linux__
+    // The same bytes as on the Mac's 16 KiB pages: with the guest in files, the alias pages earlier checks used stay in the page cache until a sweep punches them (32 pages of 4 KiB)
+    assert(count * pg < 32 * 0x4000); // metadata scans must not fault the anonymous backing in
+#else
     assert(count < 32); // metadata scans must not fault the anonymous backing in
+#endif
     ((uint8_t *)alias)[0] = 0x98;
     assert(!pages(0, alias, pg) && !pages(1, alias, pg));
     for (size_t i = 0; i < pg; ++i) assert(((uint8_t *)alias)[i] == 0);
@@ -715,8 +743,17 @@ static void file_bss(void) {
     size_t pg = memory_getpagesize();
     size_t bss_len = (g_gf_n && g_gf_chunk_pref <= (64ull << 20)) ? g_gf_chunk_pref + 2 * pg : 8 * pg;
     size_t total = pg + bss_len + pg;   // [w_page | bss | key_page]
+#if defined(TEST_PAGE_16K) && defined(__linux__)
+    // 16 KiB pages faked on a 4 KiB host: mmap aligns to the real page only, and the .bss must start on a faked one (an unaligned range is refused)
+    uint8_t *img_raw = mmap(NULL, total + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(img_raw != MAP_FAILED);
+    uint8_t *img = (uint8_t *)(((uintptr_t)img_raw + pg - 1) & ~(uintptr_t)(pg - 1));
+    if (img > img_raw) assert(!munmap(img_raw, (size_t)(img - img_raw)));
+    if (img + total < img_raw + total + pg) assert(!munmap(img + total, (size_t)(img_raw + total + pg - (img + total))));
+#else
     uint8_t *img = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(img != MAP_FAILED);
+#endif
     uint8_t *w_page = img, *bss = img + pg, *key_page = bss + bss_len;
     memset(w_page, 0x11, pg);
     memset(key_page, 0x22, pg);
@@ -769,7 +806,12 @@ static void file_bss(void) {
     memset(bss, 0x5a, pg);
     memset(bss + bss_len - pg, 0xa5, pg);
     double d1 = guest_file_dirty(NULL, pg);
+#ifdef __linux__
+    // Linux's mincore has no modified bit (dm_linux_compat.h): a resident page counts as dirty, an upper bound. Reading the holes above made those two pages resident, so they count in d0 already
+    assert(d1 >= d0 && d1 >= 2.0 * pg);
+#else
     assert(d1 >= d0 + 2.0 * pg);
+#endif
     guest_file_scan(NULL, pg);
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
     double bss_blocks = 0;
@@ -1221,7 +1263,13 @@ int main(int argc, char **argv) {
     guest_helper();
     if (!mem_map_limit_on()) metadata_limit();
 #ifdef TEST_REAL_DIRTY
+#ifdef __linux__
+    // dirty_integration is about a host page shared by two guest pages (16 KiB host pages); with 4 KiB host pages there is none, and its shared-page checks cannot hold
+    if (memory_getpagesize() > P) dirty_integration();
+    else puts("real GPU dirty tracking: not run, host page = guest page (4 KiB): no host page is shared by two guest pages");
+#else
     dirty_integration();
+#endif
 #endif
     assert(!g_nmap && !g_alias_mapped && !g_heap_cur);
     assert(info(I_UsedMem) == DM_GAME_MEM_USED);
@@ -1251,3 +1299,11 @@ int main(int argc, char **argv) {
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }
+#ifdef __linux__
+// The open file limit, raised before main as dmhost's main raises it (main.c: to 4096, as far as the hard limit allows): with DM_GUEST_FILE_CHUNK=64M the guest is 1013 files,
+// and on Linux each is held twice (guest_files_map_range's descriptor and the one dm_linux_vm_share keeps), over the 1024 a login shell's soft limit often is
+__attribute__((constructor)) static void raise_open_file_limit(void) {
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) { rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096; setrlimit(RLIMIT_NOFILE, &rl); }
+}
+#endif

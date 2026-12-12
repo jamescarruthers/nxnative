@@ -41,6 +41,9 @@
 #include <mach/thread_policy.h>
 #include <assert.h>
 #include <stdatomic.h>
+#ifndef __APPLE__
+#include "nvn_linux.h"   // Linux / Android: the Darwin interfaces used here that dm/host/linux does not supply
+#endif
 
 // ---------- Slot table, thunks, unimplemented stubs ----------
 typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
