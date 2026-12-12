@@ -657,7 +657,7 @@ def write_pair(out_dir, key, data, refl):
 def xlate_path():
     x = os.environ.get('XLATE', os.path.join(dmsh_chain.XLATE_DIR, 'dmsh_xlate'))
     try: r = subprocess.run([x, '--source-sha'], capture_output=True, text=True, timeout=120)
-    except OSError as e: raise SystemExit(f'[RED] the translator {x} does not run ({e}): set XLATE to a build of dm/gfx/tools/dmsh_xlate for this machine (dotnet publish, docs/reference/shaders.md)')
+    except OSError as e: raise SystemExit(f'[RED] the translator {x} does not run ({e}): set XLATE to a build of dm/gfx/tools/dmsh_xlate for this machine (dotnet publish, docs/reference/shaders.md)') from e
     if r.returncode or r.stdout.strip() != dmsh_chain.xlate_source_sha():
         raise SystemExit(f'[RED] the translator {x} was not built from the sources in this repository (embedded {r.stdout.strip() or r.stderr.strip()[:80]} / in repo {dmsh_chain.xlate_source_sha()})')
     return x

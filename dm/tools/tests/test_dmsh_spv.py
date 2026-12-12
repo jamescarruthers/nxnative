@@ -27,6 +27,7 @@ def glsl(stage, text):
     with tempfile.TemporaryDirectory() as d:
         src, out = os.path.join(d, 'x.' + {'vs': 'vert', 'ps': 'frag', 'cs': 'comp', 'gs': 'geom'}[stage]), os.path.join(d, 'x.spv')
         open(src, 'w').write(text)
+        assert GLSLANG   # NEED skips the tests that get here without it
         r = subprocess.run([GLSLANG, '-V', '--target-env', 'vulkan1.1', '-o', out, src], capture_output=True, text=True)
         if r.returncode: raise AssertionError(r.stdout + r.stderr)
         return open(out, 'rb').read()

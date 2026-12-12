@@ -66,7 +66,9 @@ class RewriteTarget(unittest.TestCase):
         return img, int(h['TEXT_END'], 16), int(h['PATCH_OFF'], 16), int(h['KEY_PAGE_OFF'], 16)
 
     def slot_refs(self, target):
-        return int(re.search(r"slot_refs (\d+)", self.runs[target][1]).group(1))
+        m = re.search(r"slot_refs (\d+)", self.runs[target][1])
+        assert m, self.runs[target][1]
+        return int(m.group(1))
 
     def test_default_is_apple(self):   # unset and apple give the same files, byte for byte, with no TARGET row (the Apple loader takes the table as before)
         self.assertEqual(self.runs[None][3], self.runs['apple'][3])
@@ -74,6 +76,7 @@ class RewriteTarget(unittest.TestCase):
 
     def test_apple_reads_tpidrro(self):   # each slot access starts with mrs xT, tpidrro_el0, then adrp xK, <key page>: the encoding the rewriter always had
         img, text_end, patch_off, key_page = self.words('apple')
+        assert Cs   # the class is skipped without capstone
         md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
         patch = [(o, struct.unpack_from('<I', img, o)[0]) for o in range(patch_off, len(img), 4)]
         tp = [(o, w) for o, w in patch if w & ~31 == MRS_TPIDRRO]
@@ -101,6 +104,7 @@ class RewriteTarget(unittest.TestCase):
 
     def test_linux_text_keeps_no_guest_thread_register_access(self):   # the guest's own accesses are rewritten; the only tpidr_el0 reads left are the stubs' own, each followed by its key page load
         img, text_end, patch_off, key_page = self.words('linux')
+        assert Cs   # the class is skipped without capstone
         md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
         text = [(o, struct.unpack_from('<I', img, o)[0]) for o in range(0, text_end, 4)]
         self.assertFalse([f'{o:#x}' for o, w in text if w & ~31 in (MRS_TPIDR, MSR_TPIDR, MRS_TPIDRRO) or w & 0xFFE0001F == 0xD4000001])
