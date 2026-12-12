@@ -30,8 +30,9 @@ endif
 endif
 ifeq ($(TARGET),linux)
 CC_T = clang --target=aarch64-linux-gnu
+# llvm-ar when the machine has it (the llvm package), else the cross binutils' ar, which gcc-aarch64-linux-gnu (needed for the arm64 glibc and linker anyway) always brings
 ifeq ($(origin AR),default)
-AR = llvm-ar
+AR := $(if $(shell command -v llvm-ar),llvm-ar,aarch64-linux-gnu-ar)
 endif
 RUN ?= $(if $(filter aarch64 arm64,$(shell uname -m)),,qemu-aarch64-static -L /usr/aarch64-linux-gnu)
 TARGET_LIBS = -lz

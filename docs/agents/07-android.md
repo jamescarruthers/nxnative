@@ -11,7 +11,7 @@ Everything below runs on Ubuntu 24.04, x86_64. An arm64 Linux machine runs the a
 | C compiler for aarch64 Linux | `clang` (18 here) with `--target=aarch64-linux-gnu`, the default of `dm/host/linux/cc.sh` (`DM_LINUX_CC` overrides it) | the host, its tests, the Vulkan replay's arm64 build |
 | arm64 sysroot, start files, binutils | `gcc-aarch64-linux-gnu` (brings `libc6-dev-arm64-cross` into `/usr/aarch64-linux-gnu`) | clang's link for that target; the probes' glibc build (`aarch64-linux-gnu-gcc`) |
 | zlib for arm64 | not packaged for the cross sysroot: build zlib with `aarch64-linux-gnu-gcc` and install it with `--prefix=/usr/aarch64-linux-gnu`, as the [CI job](#6-continuous-integration) does | the host link (`-lz`, the album's PNG writer) and `t_mii_sysdata` |
-| `llvm-ar` | `llvm` | `dm/host/Makefile.linux`'s libvpx, dav1d and opus archives |
+| `llvm-ar` (optional) | `llvm` | `dm/host/Makefile.linux`'s libvpx, dav1d and opus archives; without it the makefile uses `aarch64-linux-gnu-ar` |
 | arm64 emulation | `qemu-user-static` (`qemu-aarch64-static -L /usr/aarch64-linux-gnu`) | the unit tests, `dmhost --check-tables`, the probes' `host-check` |
 | Android NDK | r27c at `/opt/ndk/android-ndk-r27c` (`NDK=` for the host makefile, `ANDROID_NDK_HOME` for the probes) | `TARGET=android`, the probes |
 | Vulkan on the build machine | `libvulkan-dev` (the loader), `mesa-vulkan-drivers` (lavapipe) | `dm/gfx/tests/Makefile.linux check`; the replay opens `libvulkan.so.1` itself |
