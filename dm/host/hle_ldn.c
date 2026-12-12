@@ -20,6 +20,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include "linux/net_compat.h"   // Linux / Android: IP_BOUND_IF in Linux's terms
+#endif
 
 // Horizon nn::ldn ABI layouts (switchbrew / libnx / ldn_mitm)
 typedef struct { uint8_t raw[6]; } ldn_mac;
@@ -215,7 +218,10 @@ static int ldn_set_sock_defaults(int fd, int is_tcp) {
     int one = 1;
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
+#ifdef __APPLE__
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) return -1;
+#endif
+    // Linux has no SO_NOSIGPIPE: the one send on a stream here (ldn_send_tcp) carries MSG_NOSIGNAL instead
     if (setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) return -1;
     (void)is_tcp;
     return 0;
@@ -361,7 +367,11 @@ static int ldn_send_tcp(int fd, int type, const void *data, size_t size, int gue
     size_t sent = 0;
     uint64_t deadline = ldn_now_ms() + 500;
     while (sent < plen) {
+#ifdef __APPLE__
         ssize_t w = send(fd, pkt + sent, plen - sent, MSG_DONTWAIT);
+#else
+        ssize_t w = send(fd, pkt + sent, plen - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
         if (w > 0) { sent += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -653,7 +663,11 @@ static void *ldn_ap_thread(void *raw) {
                 unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(peer.sin_addr.s_addr);
                 if (plen != sizeof peer || peer.sin_family != AF_INET || !ldn_peer_allowed(ctx, peer.sin_addr.s_addr) ||
                     ldn_set_sock_defaults(cfd, 1) ||
+#ifdef __APPLE__
                     (!ctx->test_loopback && (!ifindex || setsockopt(cfd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0))) {
+#else
+                    (!ctx->test_loopback && (!ifindex || dm_net_bind_interface(cfd, ifindex) < 0))) {
+#endif
                     close(cfd);
                     continue;
                 }
@@ -945,7 +959,9 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     int one = 1;
     uint16_t want_port = ctx->test_loopback ? ctx->test_port : LDN_PORT;
     struct sockaddr_in bind_addr = {
+#ifdef __APPLE__
         .sin_len = sizeof bind_addr,
+#endif
         .sin_family = AF_INET,
         .sin_port = htons(want_port),
         .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
@@ -1070,7 +1086,9 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
                                  int bcast_ok, size_t *out_peers, int *out_sent, int *out_err) {
     if (ctx->test_loopback) {
         struct sockaddr_in to = {
+#ifdef __APPLE__
             .sin_len = sizeof to,
+#endif
             .sin_family = AF_INET,
             .sin_port = htons(port),
             .sin_addr.s_addr = ctx->test_scan_ip_n ? ctx->test_scan_ip_n : htonl(INADDR_LOOPBACK),
@@ -1085,10 +1103,18 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
     if (bcast_ok) {
         uint32_t directed = local_ip_n | ~mask_n;
         if (directed && directed != local_ip_n) {
+#ifdef __APPLE__
             struct sockaddr_in b1 = {.sin_len = sizeof b1, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = directed};
+#else
+            struct sockaddr_in b1 = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = directed};
+#endif
             if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &b1, 0, local_ip_n) == 0 && out_sent) (*out_sent)++;
         }
+#ifdef __APPLE__
         struct sockaddr_in b2 = {.sin_len = sizeof b2, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_BROADCAST};
+#else
+        struct sockaddr_in b2 = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_BROADCAST};
+#endif
         if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &b2, 0, local_ip_n) == 0 && out_sent) (*out_sent)++;
     }
 
@@ -1099,7 +1125,11 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
         if (!peers[i] || peers[i] == local_ip_n) continue;
         unsigned ifindex = dm_net_lan_peer_interface(peers[i]);
         if (!ifindex) continue;
+#ifdef __APPLE__
         struct sockaddr_in p = {.sin_len = sizeof p, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = peers[i]};
+#else
+        struct sockaddr_in p = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = peers[i]};
+#endif
         if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &p, ifindex, 0) == 0) {
             if (out_sent) (*out_sent)++;
         } else if (out_err && !*out_err) {
@@ -1127,7 +1157,9 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
     int one = 1;
     int bcast_ok = !ctx->test_no_broadcast && (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one) == 0);
     struct sockaddr_in local_bind = {
+#ifdef __APPLE__
         .sin_len = sizeof local_bind,
+#endif
         .sin_family = AF_INET,
         .sin_port = 0,
         .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
@@ -1229,13 +1261,21 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return LDN_RES_CONNECT_FAILED;
     if (ldn_set_sock_defaults(fd, 1) ||
+#ifdef __APPLE__
         (!ctx->test_loopback && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0)) {
+#else
+        (!ctx->test_loopback && dm_net_bind_interface(fd, ifindex) < 0)) {
+#endif
         close(fd);
         return LDN_RES_CONNECT_FAILED;
     }
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
+#ifdef __APPLE__
     struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = host_n};
+#else
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = host_n};
+#endif
     int rc = connect(fd, (const struct sockaddr *)&to, sizeof to);
     int err = rc ? errno : 0;
     if (rc && err == EINPROGRESS) {

@@ -23,7 +23,11 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <sys/event.h>
+#else
+#include "linux/net_compat.h"   // Linux / Android: IP_BOUND_IF, disconnectx, TCP_CONNECTION_INFO and lo0 in Linux's terms
+#endif
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -110,7 +114,12 @@ static int net_errno(int e) {   // Darwin's errno as Horizon's (Linux's) number
         case EISCONN: return 106; case ENOTCONN: return 107; case ESHUTDOWN: return 108;
         case ETIMEDOUT: return 110; case ECONNREFUSED: return 111; case EHOSTDOWN: return 112;
         case EHOSTUNREACH: return 113; case EALREADY: return 114; case EINPROGRESS: return 115;
+#ifdef __APPLE__
         case ECANCELED: return 125; default: return 5;
+#else
+        // Linux's numbers are Horizon's: every errno, listed above or not, is its own translation. Darwin's unlisted ones have no Horizon meaning and become EIO
+        case ECANCELED: return 125; default: return e;
+#endif
     }
 }
 static int net_host_result(int result, int err) { return result < 0 ? net_error(net_errno(err)) : result; }
@@ -154,12 +163,20 @@ static int net_loopback(uint32_t addr) { return (ntohl(addr) >> 24) == 127; }
 static unsigned net_lo0(void) {
     static _Atomic unsigned index;
     unsigned i = atomic_load_explicit(&index, memory_order_relaxed);
+#ifdef __APPLE__
     if (!i) { i = if_nametoindex("lo0"); atomic_store_explicit(&index, i, memory_order_relaxed); }
+#else
+    if (!i) { i = if_nametoindex(DM_NET_LOOPBACK_IF); atomic_store_explicit(&index, i, memory_order_relaxed); }
+#endif
     return i;
 }
 static int net_lan_name(const char *name) {
+#ifdef __APPLE__
     return name && strncmp(name, "pdp", 3) && strncmp(name, "utun", 4) && strncmp(name, "ipsec", 5) &&
         strncmp(name, "awdl", 4) && strncmp(name, "llw", 3);
+#else
+    return dm_net_linux_lan_name(name);   // cellular, tunnels and virtual links by their Linux / Android names (linux/net_compat.h)
+#endif
 }
 static int net_lan_address(const struct ifaddrs *p) {
     unsigned need = IFF_UP | IFF_RUNNING | IFF_BROADCAST;
@@ -248,7 +265,11 @@ unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_pee
 size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
+#ifdef __APPLE__
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
+#else
+    if (dm_net_bind_interface(fd, index) < 0) return errno;   // IP_UNICAST_IF (linux/net_compat.h): egress only; admission stays this file's
+#endif
     s->scope = index;
     return 0;
 }
@@ -261,13 +282,21 @@ static int net_native_onlink(const net_slot *s) { return s->scope && net_peer_in
 
 // The native descriptor is always non-blocking: guest blocking calls wait here, in slices, with the guest core released (dm_thread_native_wait), as main's offline waits do.
 // Every socket gets SO_NOSIGPIPE: Darwin has no MSG_NOSIGNAL, and a send to a peer that closed would otherwise raise SIGPIPE and end the process instead of returning EPIPE.
-// In LAN mode, IP_TTL=1 caps egress to a single hop and IP_RECVPKTINFO delivers each UDP datagram's arrival interface for admission.
+// Linux has no SO_NOSIGPIPE: every send of this file carries MSG_NOSIGNAL instead (net_message_flags), which gives the same EPIPE.
+// In LAN mode, IP_TTL=1 caps egress to a single hop and IP_RECVPKTINFO delivers each UDP datagram's arrival interface for admission (Linux names that option IP_PKTINFO,
+// the control message's own name).
 static int net_register_slot(int fd, net_slot s) {
     int one = 1, lan = dm_net_lan_isolated();
+#ifdef __APPLE__
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
         (lan && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
         (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
+#else
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        (lan && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
+        (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one) < 0)) {
+#endif
         int e = errno; close(fd); return net_error(net_errno(e));
     }
     dm_host_mutex_lock(&g_net_lock);
@@ -321,7 +350,11 @@ static int net_addr_in(const void *p, unsigned n, struct sockaddr_in *out) {
     if (a.family != 2) return net_error(97);   // EAFNOSUPPORT
     // The length byte inside the sockaddr is not validated, as Horizon's bsd service (FreeBSD's bind/connect) takes the caller's length argument and ignores sa_len:
     // Portal 2's engine binds a sockaddr_in whose sin_len is an uninitialized stack byte (0x80 on the run that crashed), which real hardware accepts
+#ifdef __APPLE__
     memset(out, 0, sizeof *out); out->sin_len = sizeof *out; out->sin_family = AF_INET;
+#else
+    memset(out, 0, sizeof *out); out->sin_family = AF_INET;   // Linux's sockaddr_in has no length byte
+#endif
     out->sin_port = a.port; out->sin_addr.s_addr = a.address; return 0;
 }
 // Copies at most the caller's capacity and returns the full length, as BSD does for a short buffer
@@ -403,15 +436,24 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
     if (s->bound_addr && (!local_scope || (index && local_scope != index))) return EADDRNOTAVAIL;
     if (s->connection == NET_NATIVE_PEER) {
         if (s->type == 1) {
+#ifdef __APPLE__
             struct tcp_connection_info info;
             socklen_t n = sizeof info;
             if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &n) < 0) return errno;
+#else
+            struct { int tcpi_state; } info = {dm_net_tcp_bsd_state(fd)};   // TCP_INFO's state in BSD's numbers (linux/net_compat.h)
+            if (info.tcpi_state < 0) return errno;
+#endif
             enum { NET_TCPS_CLOSED = 0, NET_TCPS_SYN_SENT = 2, NET_TCPS_SYN_RECEIVED = 3 };
             if (info.tcpi_state == NET_TCPS_SYN_SENT || info.tcpi_state == NET_TCPS_SYN_RECEIVED) return EALREADY;
             if (info.tcpi_state != NET_TCPS_CLOSED) return EISCONN;
         } else {
             // AF_UNSPEC cannot disconnect IPv4 on Darwin. disconnectx keeps the port and clears the source.
+#ifdef __APPLE__
             if (disconnectx(fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY) < 0) return errno;
+#else
+            if (dm_net_udp_disconnect(fd) < 0) return errno;   // Linux: AF_UNSPEC, then the port taken again if that released it
+#endif
         }
         s->connection = NET_UNCONNECTED;
     }
@@ -436,7 +478,11 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
     s->conn_addr = dest;
     s->conn_port = a->sin_port;
     if (s->type == 2 && s->bound_addr && net_source(fd) != s->bound_addr) {
+#ifdef __APPLE__
         if (!disconnectx(fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY)) s->connection = NET_UNCONNECTED;
+#else
+        if (!dm_net_udp_disconnect(fd)) s->connection = NET_UNCONNECTED;
+#endif
         return EADDRNOTAVAIL;
     }
     return err;
@@ -547,7 +593,11 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         int fd = accept(r.fd, (struct sockaddr *)&a, &n), err = errno;
         if (fd >= 0) {
             unsigned index = n == sizeof a && a.sin_family == AF_INET ? net_inbound_interface(fd, a.sin_addr.s_addr) : 0;
+#ifdef __APPLE__
             if (!index || setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) { close(fd); continue; }
+#else
+            if (!index || dm_net_bind_interface(fd, index) < 0) { close(fd); continue; }
+#endif
             child.scope = index; child.conn_addr = a.sin_addr.s_addr; child.conn_port = a.sin_port;
             result = net_register_slot(fd, child);
             if (result >= 0) net_addr_out(addr, len, &a);
@@ -623,6 +673,9 @@ static int net_message_flags(int flags, int sending) {
     if (flags & NX_MSG_PEEK) out |= MSG_PEEK;
     // In LAN mode, DONTROUTE is implicit (IP_TTL=1 + scoped routing); Darwin's MSG_DONTROUTE bypasses IP_BOUND_IF.
     if ((flags & NX_MSG_DONTROUTE) && !dm_net_lan_isolated()) out |= MSG_DONTROUTE;
+#ifndef __APPLE__
+    if (sending) out |= MSG_NOSIGNAL;   // Linux has no SO_NOSIGPIPE: a send to a peer that closed returns EPIPE instead of raising SIGPIPE
+#endif
     return out;   // DONTWAIT, WAITALL and blocking are handled around the non-blocking native call; NOSIGNAL always holds (SO_NOSIGPIPE)
 }
 
@@ -750,14 +803,22 @@ static ssize_t net_fanout(int fd, const net_slot *s, const void *buf, size_t len
     int sent = 0, err = 0;
     unsigned real_if = s->bound_addr ? s->scope : bcast_if;
     if (real_if && !net_loopback(s->bound_addr) && (bcast_addr == INADDR_BROADCAST || !s->bound_addr || bcast_if == s->scope)) {
+#ifdef __APPLE__
         struct sockaddr_in ba = {.sin_len = sizeof ba, .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = bcast_addr};
+#else
+        struct sockaddr_in ba = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = bcast_addr};
+#endif
         if (net_udp_output(fd, s, buf, len, flags, &ba, real_if) >= 0) sent = 1;
         else if (!net_bcast_tolerable(errno)) err = errno;
     }
     for (size_t i = 0; i < n; i++) {
         unsigned index = net_peer_interface(peers[i]);
         if (!index || (s->bound_addr && index != s->scope)) continue;
+#ifdef __APPLE__
         struct sockaddr_in pa = {.sin_len = sizeof pa, .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = peers[i]};
+#else
+        struct sockaddr_in pa = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = peers[i]};
+#endif
         if (net_udp_output(fd, s, buf, len, flags, &pa, index) >= 0) sent = 1;
         else err = errno;
     }
@@ -851,7 +912,9 @@ static int net_option(int level, int option, int *hostlevel, int *hostoption, un
             case 16: *hostoption = SO_DONTROUTE; break; case 32: *hostoption = SO_BROADCAST; break;
             case 128: *hostoption = SO_LINGER; *size = sizeof(struct linger); break;
             case 256: *hostoption = SO_OOBINLINE; break; case 512: *hostoption = SO_REUSEPORT; break;
+#ifdef __APPLE__
             case 0x800: *hostoption = SO_NOSIGPIPE; break;
+#endif
             case 0x1001: *hostoption = SO_SNDBUF; break; case 0x1002: *hostoption = SO_RCVBUF; break;
             case 0x1003: *hostoption = SO_SNDLOWAT; break; case 0x1004: *hostoption = SO_RCVLOWAT; break;
             case 0x1007: *hostoption = SO_ERROR; break; case 0x1008: *hostoption = SO_TYPE; break;
@@ -901,6 +964,16 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
         else { close(r.fd); return net_error(22); }
         close(r.fd); return 0;
     }
+#ifndef __APPLE__
+    if (level == 0xffff && option == 0x800) {
+        // SO_NOSIGPIPE: Linux has no such option, and every send here carries MSG_NOSIGNAL, so it is always on, as the Apple build keeps it in the kernel: a set of any
+        // int is accepted and changes nothing, a get reads 1
+        close(r.fd);
+        if (*len < sizeof(int) || (set && *len != sizeof(int))) return net_error(22);
+        if (!set) { int one = 1; dm_guest_write_prepare(value, sizeof one); memcpy(value, &one, sizeof one); *len = sizeof one; }
+        return 0;
+    }
+#endif
     int hl, ho; unsigned size;
     if (net_option(level, option, &hl, &ho, &size)) { close(r.fd); return -1; }
     if (set && level == 0xffff && (option == 2 || option == 0x1007 || option == 0x1008)) { close(r.fd); return net_error(92); }   // read-only
@@ -975,6 +1048,8 @@ static int16_t net_poll_revents(short h) {
 }
 // Urgent data (guest POLLPRI / POLLRDBAND) is not asked of Darwin's poll: Darwin poll never reports TCP urgent data and reports both bits at every EOF (TCP and UDP alike).
 // A stream asking for them is watched on a kqueue instead (EVFILT_EXCEPT with NOTE_OOB), whose fd is the host poll's last entry so an arrival ends the wait.
+// Linux's poll has neither fault: it reports POLLPRI for a TCP socket exactly while urgent data waits (tcp_poll), never at EOF, and no POLLPRI or POLLRDBAND for UDP, so
+// there a stream asking for urgent data asks the host poll for POLLPRI, and the guest's POLLPRI / POLLRDBAND are set from it.
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
     if (count > DM_NET_FD_END) return net_error(22);
     if (count && !fds) return net_error(14);
@@ -993,10 +1068,14 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         host[i].fd = refs[i].fd; host[i].events = asked & ~(POLLPRI | POLLRDBAND);
         if (refs[i].type != 1 || !(asked & (POLLPRI | POLLRDBAND))) continue;
         urgent[i] = asked & (POLLPRI | POLLRDBAND);
+#ifdef __APPLE__
         if (kq < 0 && (kq = host[count].fd = kqueue()) < 0) { result = net_error(net_errno(errno)); goto out; }
         struct kevent watch; EV_SET(&watch, refs[i].fd, EVFILT_EXCEPT, EV_ADD | EV_CLEAR, NOTE_OOB, 0, (void *)(uintptr_t)i);
         if (kevent(kq, &watch, 1, NULL, 0, NULL) < 0) { result = net_error(net_errno(errno)); goto out; }
         host[count].events = POLLIN;
+#else
+        host[i].events |= POLLPRI;
+#endif
     }
     nfds_t nfds = kq >= 0 ? (nfds_t)cap : (nfds_t)count;
     uint64_t start = net_ms();
@@ -1006,6 +1085,7 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         dm_thread_native_wait(1); int ready = poll(host, nfds, wait), err = errno; dm_thread_native_wait(0);
         if (ready < 0 && err == EINTR) continue;
         if (ready < 0) { result = net_error(net_errno(err)); break; }
+#ifdef __APPLE__
         if (kq >= 0 && host[count].revents) {
             struct kevent got[16]; const struct timespec now = {0, 0}; int n;
             while ((n = kevent(kq, NULL, 0, got, 16, &now)) > 0)
@@ -1017,6 +1097,10 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
                     }
                 }
         }
+#else
+        for (uint64_t i = 0; i < count; i++)
+            if (urgent[i] && (host[i].revents & POLLPRI)) host[i].revents = (short)((host[i].revents & ~POLLPRI) | urgent[i]);
+#endif
         result = invalid;
         for (uint64_t i = 0; i < count; i++) if (refs[i].fd >= 0) {
             int16_t revents = net_live(&refs[i]) ? net_poll_revents(host[i].revents) : 0x20;   // closed during the wait
@@ -1024,6 +1108,9 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         }
         if (result || timeout_ms == 0 || (timeout_ms > 0 && net_ms() - start >= (uint64_t)timeout_ms)) break;
     }
+#ifndef __APPLE__
+    goto out;   // the label is the kqueue set-up's error exit, which Linux has none of: falling through to it is the only way there
+#endif
 out:
     for (uint64_t i = 0; i < count; i++) if (refs[i].fd >= 0) close(refs[i].fd);
     if (kq >= 0) close(kq);
@@ -1050,7 +1137,13 @@ int dm_net_is_event(int guest) {
 int dm_net_eventfd(uint64_t initial, int flags) {
     int pair[2], one = 1;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return net_error(net_errno(errno));
+#ifdef __APPLE__
     if (fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0 || setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) {
+#else
+    // Linux: no SO_NOSIGPIPE, and none needed: the write end is written only under g_net_lock while the slot (and so the read end) is open
+    (void)one;
+    if (fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0) {
+#endif
         int e = errno; close(pair[0]); close(pair[1]); return net_error(net_errno(e));
     }
     if (initial) (void)send(pair[1], "", 1, MSG_DONTWAIT);   // signal before publishing the slot so no concurrent reader/closer sees half-initialized state
@@ -1106,7 +1199,11 @@ static uint64_t g_ip_at; static int g_ip_found = -1; static uint32_t g_ip_addres
 // takes it; connect sends nothing) has the route's source as its own address. 0 when there is no IPv4 route
 static uint32_t net_route_source(void) {
     int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
+#ifdef __APPLE__
     struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9)}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
+#else
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
+#endif
     to.sin_addr.s_addr = htonl(0xc0000201);
     if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) && me.sin_family == AF_INET) a = me.sin_addr.s_addr;
     close(s); return a;
