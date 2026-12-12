@@ -95,13 +95,83 @@ void main() {
 '''
 GS_RES = {'cbufs': [], 'sbufs': [], 'textures': [], 'images': [], 'notes': []}
 
+# Geometry: each triangle as it is, into viewport 1 (gl_ViewportIndex: multiViewport)
+GS_VP = '''#version 450
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+layout(location = 0) in vec4 in_attr0[];
+layout(location = 0) out vec4 out_attr0;
+void main() {
+    for (int i = 0; i < 3; i++) {
+        gl_Position = gl_in[i].gl_Position;
+        gl_ViewportIndex = 1;
+        out_attr0 = in_attr0[i];
+        EmitVertex();
+    }
+    EndPrimitive();
+}
+'''
+
+# Vertex, capturing transform feedback: the vertex shader above with its position also as output 1; buffer 0 takes output 1's xyz and output 0 (the colour), 28 bytes a vertex:
+# the layout of the quads' own vertices, so DrawTransformFeedback can draw them again (the "tf" of the translator job, dmsh_build.py tf_layout)
+VS_TF = VS.replace('layout(location = 0) out vec4 out_attr0;', 'layout(location = 0) out vec4 out_attr0;\nlayout(location = 1) out vec4 out_attr1;').replace(
+    'out_attr0 = in_attr1;', 'out_attr0 = in_attr1;\n    out_attr1 = in_attr0;')
+VS_TF_JOB = {'c1': '', 'tf': [{'stride': 28, 'outputs': [[1, 0, 3], [0, 0, 4]]}, [], [], []]}
+
+# Pixel: the colour from the graphics push constants (c[24] row 1: block 0, byte 16)
+PS_PUSH = '''#version 450
+layout(set = 0, binding = 0) uniform fp_c24_T { vec4 data[4096]; } fp_c24;
+layout(location = 0) out vec4 out_attr0;
+void main() { out_attr0 = fp_c24.data[1]; }
+'''
+PS_PUSH_RES = {'cbufs': [], 'sbufs': [], 'textures': [], 'images': [], 'notes': [], 'frag_out_map': 15}
+
+# Pixel: a buffer texture in combined slot 0 (handle word 8), element 0 on the left half of the target, element 1 on the right
+PS_TBUF = '''#version 450
+layout(set = 0, binding = 0) uniform samplerBuffer fp_t_tcb_8;
+layout(location = 0) out vec4 out_attr0;
+void main() { out_attr0 = texelFetch(fp_t_tcb_8, gl_FragCoord.x < 32.0 ? 0 : 1); }
+'''
+PS_TBUF_RES = {'cbufs': [], 'sbufs': [], 'images': [], 'notes': [], 'frag_out_map': 15,
+               'textures': [{'binding': 0, 'type': 2, 'format': 'Unknown', 'cbuf_slot': -1, 'handle': 8, 'array': 0, 'separate': False, 'flags': 0}]}
+
+# Hull (tessellation control): a patch of three control points passed on, every level 1
+HS = '''#version 450
+layout(vertices = 3) out;
+layout(location = 0) in vec4 in_attr0[];
+layout(location = 0) out vec4 out_attr0[];
+void main() {
+    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+    out_attr0[gl_InvocationID] = in_attr0[gl_InvocationID];
+    gl_TessLevelInner[0] = 1.0; gl_TessLevelInner[1] = 1.0;
+    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0; gl_TessLevelOuter[2] = 1.0; gl_TessLevelOuter[3] = 1.0;
+}
+'''
+HS_RES = {'cbufs': [], 'sbufs': [], 'textures': [], 'images': [], 'notes': []}
+HS_JOB = {'c1': '', 'tess_mode': {'spacing': 'equal'}}
+# Domain (tessellation evaluation): the patch's triangle by barycentric weights. The module is written for quads with a clockwise winding, as the translator writes fixed modes; the
+# control section declares triangles and counter-clockwise ("tess_mode"), which the replay must give it: as quads the patch would cover another shape
+DS = '''#version 450
+layout(quads, equal_spacing, cw) in;
+layout(location = 0) in vec4 in_attr0[];
+layout(location = 0) out vec4 out_attr0;
+void main() {
+    vec3 w = gl_TessCoord;
+    gl_Position = w.x * gl_in[0].gl_Position + w.y * gl_in[1].gl_Position + w.z * gl_in[2].gl_Position;
+    out_attr0 = in_attr0[0];
+}
+'''
+DS_RES = {'cbufs': [], 'sbufs': [], 'textures': [], 'images': [], 'notes': []}
+DS_JOB = {'c1': '', 'tess_mode': {'mode': 'triangles', 'winding': 'ccw'}}
+
 FIXTURES = [('vs', 'vs', VS, VS_RES), ('ps_tex', 'ps', PS_TEX, PS_TEX_RES), ('ps_color', 'ps', PS_COLOR, PS_COLOR_RES), ('ps_sep', 'ps', PS_SEP, PS_SEP_RES),
-            ('cs_img', 'cs', CS, CS_RES), ('gs_mirror', 'gs', GS, GS_RES)]
+            ('cs_img', 'cs', CS, CS_RES), ('gs_mirror', 'gs', GS, GS_RES), ('gs_vp1', 'gs', GS_VP, GS_RES), ('vs_tf', 'vs', VS_TF, VS_RES, VS_TF_JOB), ('ps_push', 'ps', PS_PUSH, PS_PUSH_RES),
+            ('ps_tbuf', 'ps', PS_TBUF, PS_TBUF_RES), ('hs_pass', 'hs', HS, HS_RES, HS_JOB), ('ds_tri', 'ds', DS, DS_RES, DS_JOB)]
 
 
 def glsl(stage, text, glslang):
     with tempfile.TemporaryDirectory() as d:
-        src, out = os.path.join(d, 'x.' + {'vs': 'vert', 'ps': 'frag', 'cs': 'comp', 'gs': 'geom'}[stage]), os.path.join(d, 'x.spv')
+        src, out = os.path.join(d, 'x.' + {'vs': 'vert', 'ps': 'frag', 'cs': 'comp', 'gs': 'geom', 'hs': 'tesc', 'ds': 'tese'}[stage]), os.path.join(d, 'x.spv')
         open(src, 'w').write(text)
         r = subprocess.run([glslang, '-V', '--target-env', 'vulkan1.1', '-o', out, src], capture_output=True, text=True)
         if r.returncode:
@@ -117,8 +187,8 @@ def main():
         sys.exit('[RED] glslangValidator is not installed: the Vulkan replay tests compile their shader fixtures with it')
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
-    for name, stage, text, res in FIXTURES:
-        data, refl = dmsh_spv.convert(name, stage, glsl(stage, text, glslang), res, {'c1': ''}, pad=[1] if stage == 'vs' else ())
+    for name, stage, text, res, *job in FIXTURES:
+        data, refl = dmsh_spv.convert(name, stage, glsl(stage, text, glslang), res, job[0] if job else {'c1': ''}, pad=[1] if stage == 'vs' else ())
         open(os.path.join(out, name + '_v.spv'), 'wb').write(data)
         open(os.path.join(out, name + '_v.json'), 'w').write(json.dumps(refl, indent=1) + '\n')
 

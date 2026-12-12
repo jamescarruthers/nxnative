@@ -63,6 +63,17 @@ make -C dm/gfx/tests -f Makefile.linux GAME=010015100B514000 ARCH=aarch64 CC="cl
 
 That is as near as this machine gets to the host's own path: `dmhost` itself needs a game to reach the replay. What the replay implements, and what still reports `[RED]`, is in `dm/gfx/vkr/VULKAN.md`.
 
+### Guest Vulkan (the pass-through)
+
+A game that renders with Vulkan on the console (the graphics API column of the games table) gets `dm/gfx/vkp` on Linux and Android: its `vk*` imports resolve to a pass-through layer on the replay's device (`dmhost` links it with `GFX=vk` for every profile). `check` above ends with its test; alone:
+
+```sh
+make -C dm/gfx/tests -f Makefile.linux GAME=010015100B514000 check-vkp
+python3 dm/gfx/vkp/vkp_coverage.py --check    # every entry point hle_vk.m hooks, and its state here
+```
+
+`t_vk_pass` runs once per memory backing (`DM_VK_POOL=import`, `copy`), then under the Khronos validation layer when it is installed (a message fails it). The design, what is not done and what is unverified are in [`dm/gfx/vkp/VKPASS.md`](../../dm/gfx/vkp/VKPASS.md).
+
 ## 5. Keeping the Apple builds unchanged
 
 Linux support lives in `dm/host/linux` (force-included by `cc.sh`, never on an Apple include path) and in branches of shared files. The rule for a shared file that the Apple builds compile (host, graphics, test sources): every edit is under a Linux or non-Apple conditional (`#ifdef __linux__`, `#ifndef __APPLE__`, or the `#else` of an `#ifdef __APPLE__`), so the file's Apple preprocessed output is the same as before. No Mac is needed to show that:

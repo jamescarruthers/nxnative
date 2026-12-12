@@ -37,12 +37,16 @@ const vkr_feature vkr_features[] = {
     {"feature.wideLines", VKR_OPTIONAL, "SetLineWidth above 1"},
     {"vk12.samplerMirrorClampToEdge", VKR_WANTED, "wrap modes MIRROR_CLAMP and MIRROR_CLAMP_TO_EDGE (without it MIRRORED_REPEAT)"},
     {"feature.textureCompressionASTC_LDR", VKR_WANTED, "ASTC textures as they are stored (Switch 2 games use them; the Adreno 740 has them)"},
-    {"feature.textureCompressionBC", VKR_OPTIONAL, "BC1-7 textures as they are stored (Adreno has none: decompressing on upload is not written yet)"},
+    {"feature.textureCompressionBC", VKR_OPTIONAL, "BC1-7 textures as they are stored; without it BC1-5 and BC7 are decoded on the CPU at upload (vkr_bc.c; DM_VK_BC=cpu forces it), BC6H is not drawn"},
+    {"feature.tessellationShader", VKR_WANTED, "tessellation, native: patch draws with the program's hull and domain shaders (without it they are not drawn)"},
+    {"ext.VK_EXT_transform_feedback", VKR_WANTED, "transform feedback, native (BeginTransformFeedback..., DrawTransformFeedback, TF_PRIMITIVES_WRITTEN counters); without it captures are not made"},
+    {"feature.multiViewport", VKR_WANTED, "viewports and scissors past the first (SetViewports / SetScissors with first + count > 1)"},
     {"ext.VK_EXT_external_memory_host", VKR_WANTED, "memory pools on the guest's own pages, zero-copy (DM_VK_POOL=import); without it the copy backing"},
     {"limit.minImportedHostPointerAlignment", VKR_WANTED, "pools whose range is not aligned to it fall back to the copy backing"},
     {"dcc.depthClipControl", VKR_WANTED, "NVN's default depth mode (near = -w) as the device's own clip space; without it the shaders' DMSH_VK_SPEC_DEPTH_GL rewrite"},
     {"ext.VK_KHR_index_type_uint8", VKR_WANTED, "NVN_INDEX_TYPE_UNSIGNED_BYTE index buffers (or VK_EXT_index_type_uint8)"},
-    {"cbc.customBorderColors", VKR_WANTED, "sampler border colors other than the three Vulkan has (not used yet)"},
+    {"cbc.customBorderColors", VKR_WANTED, "sampler border colors other than the three Vulkan has (with customBorderColorWithoutFormat; without them the nearest of the three)"},
+    {"vk12.samplerFilterMinmax", VKR_WANTED, "sampler reduction modes MIN and MAX (without it the average)"},
     {"vk12.drawIndirectCount", VKR_WANTED, "indirect-count multi-draws (MultiDrawArrays / MultiDrawElementsIndirectCount) as vkCmdDraw*IndirectCount; without it they are not drawn"},
     {"feature.multiDrawIndirect", VKR_OPTIONAL, "enabled when offered (indirect draws of more than one record)"},
     {"feature.drawIndirectFirstInstance", VKR_WANTED, "a base instance in an indirect draw's record"},
@@ -53,6 +57,7 @@ const vkr_feature vkr_features[] = {
     {"feature.shaderStorageImageReadWithoutFormat", VKR_WANTED, "storage images the translator declares with no format, read"},
     {"feature.shaderStorageImageWriteWithoutFormat", VKR_WANTED, "storage images the translator declares with no format, written"},
     {"feature.shaderStorageImageExtendedFormats", VKR_WANTED, "storage images of the extended formats (RG16F, R11G11B10F...)"},
+    {"feature.pipelineStatisticsQuery", VKR_WANTED, "the pipeline statistics counters (INPUT_VERTICES ... CLIPPER_OUTPUT_PRIMITIVES); without it they report 0"},
     {"feature.occlusionQueryPrecise", VKR_WANTED, "SAMPLES_PASSED counters as sample counts; without it a report may read 1 for any number of samples"},
 };
 const unsigned vkr_nfeatures = sizeof vkr_features / sizeof *vkr_features;
@@ -132,18 +137,21 @@ static int init_device(void) {
     VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceIndexTypeUint8FeaturesKHR u8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
     const char *en[16]; uint32_t nen = 0;
     void **tail = &f13.pNext;
     int has_dcc = has_ext(ext, ne, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME), has_u8k = has_ext(ext, ne, VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME),
-        has_u8e = has_ext(ext, ne, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME), has_cbc = has_ext(ext, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+        has_u8e = has_ext(ext, ne, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME), has_cbc = has_ext(ext, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME),
+        has_xfb = has_ext(ext, ne, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
     g_vk.emh = has_ext(ext, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);   // its dependency VK_KHR_external_memory is core in 1.1
     g_vk.swapchain = g_vk.surface && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (has_dcc) { *tail = &dcc; tail = &dcc.pNext; }
     if (has_u8k || has_u8e) { *tail = &u8; tail = &u8.pNext; }
     if (has_cbc) { *tail = &cbc; tail = &cbc.pNext; }
+    if (has_xfb) { *tail = &xfb; tail = &xfb.pNext; }
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
     free(ext);
     if (!f13.dynamicRendering || !f13.synchronization2 || !f12.timelineSemaphore) {
@@ -164,14 +172,20 @@ static int init_device(void) {
     g_vk.depth_bias_clamp = on.depthBiasClamp = f->depthBiasClamp;
     g_vk.astc = on.textureCompressionASTC_LDR = f->textureCompressionASTC_LDR;
     g_vk.bc = on.textureCompressionBC = f->textureCompressionBC;
+    const char *bcm = getenv("DM_VK_BC");   // "cpu": decode BC on the CPU even where the device has it (tests, and a check of the decoder on a phone)
+    g_vk.bc_off = !g_vk.bc || (bcm && !strcmp(bcm, "cpu"));
+    g_vk.tess = on.tessellationShader = f->tessellationShader;
+    g_vk.multi_viewport = on.multiViewport = f->multiViewport;
     VkPhysicalDeviceVulkan13Features e13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; e13.dynamicRendering = 1; e13.synchronization2 = 1;
     VkPhysicalDeviceVulkan12Features e12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &e13}; e12.timelineSemaphore = 1;
     g_vk.mirror_clamp = e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+    g_vk.minmax = e12.samplerFilterMinmax = f12.samplerFilterMinmax;
     g_vk.draw_indirect_count = e12.drawIndirectCount = f12.drawIndirectCount;
     g_vk.host_query_reset = e12.hostQueryReset = f12.hostQueryReset;   // required by Vulkan 1.2: a submission's occlusion queries are reset on the host once it completed
     g_vk.multi_draw_indirect = on.multiDrawIndirect = f->multiDrawIndirect;
     g_vk.draw_indirect_first_instance = on.drawIndirectFirstInstance = f->drawIndirectFirstInstance;
     g_vk.occlusion_precise = on.occlusionQueryPrecise = f->occlusionQueryPrecise;
+    g_vk.pipeline_stats = on.pipelineStatisticsQuery = f->pipelineStatisticsQuery;
     g_vk.geometry = on.geometryShader = f->geometryShader;
     g_vk.frag_stores = on.fragmentStoresAndAtomics = f->fragmentStoresAndAtomics;
     g_vk.vtx_stores = on.vertexPipelineStoresAndAtomics = f->vertexPipelineStoresAndAtomics;
@@ -180,10 +194,12 @@ static int init_device(void) {
     VkPhysicalDeviceDepthClipControlFeaturesEXT edcc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceIndexTypeUint8FeaturesKHR eu8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT ecbc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT exfb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     tail = &e13.pNext;
     if (has_dcc && dcc.depthClipControl) { edcc.depthClipControl = 1; *tail = &edcc; tail = &edcc.pNext; en[nen++] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME; g_vk.dcc = 1; }
     if ((has_u8k || has_u8e) && u8.indexTypeUint8) { eu8.indexTypeUint8 = 1; *tail = &eu8; tail = &eu8.pNext; en[nen++] = has_u8k ? VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME : VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME; g_vk.u8 = 1; }
-    if (has_cbc && cbc.customBorderColors) { ecbc.customBorderColors = 1; ecbc.customBorderColorWithoutFormat = cbc.customBorderColorWithoutFormat; *tail = &ecbc; tail = &ecbc.pNext; en[nen++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME; g_vk.cbc = 1; }
+    if (has_cbc && cbc.customBorderColors) { ecbc.customBorderColors = 1; ecbc.customBorderColorWithoutFormat = cbc.customBorderColorWithoutFormat; *tail = &ecbc; tail = &ecbc.pNext; en[nen++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME; g_vk.cbc = 1; g_vk.cbc_nofmt = cbc.customBorderColorWithoutFormat; }
+    if (has_xfb && xfb.transformFeedback) { exfb.transformFeedback = 1; *tail = &exfb; tail = &exfb.pNext; en[nen++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME; g_vk.xfb = 1; }
     if (g_vk.emh) en[nen++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;   // VK_KHR_external_memory is core in 1.1
     if (g_vk.swapchain) en[nen++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     float prio = 1.0f;
@@ -205,10 +221,32 @@ static int init_device(void) {
         g_vk.import_align = h.minImportedHostPointerAlignment;
         if (!vkGetMemoryHostPointerPropertiesEXT) g_vk.emh = 0;
     }
+    if (g_vk.cbc) {
+        VkPhysicalDeviceCustomBorderColorPropertiesEXT cp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &cp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        g_vk.cbc_max = cp.maxCustomBorderColorSamplers;
+    }
+    if (g_vk.xfb) {
+        VkPhysicalDeviceTransformFeedbackPropertiesEXT xp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &xp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        g_vk.xfb_query = xp.transformFeedbackQueries; g_vk.xfb_draw = xp.transformFeedbackDraw;
+        if (!vkCmdBindTransformFeedbackBuffersEXT || !vkCmdBeginTransformFeedbackEXT || !vkCmdEndTransformFeedbackEXT) g_vk.xfb = 0;
+        if (!vkCmdDrawIndirectByteCountEXT) g_vk.xfb_draw = 0;
+        if (!vkCmdBeginQueryIndexedEXT || !vkCmdEndQueryIndexedEXT) g_vk.xfb_query = 0;
+    }
+    if (g_vk.pipeline_stats)   // the statistics a query counts: every one NVN has, but the tessellation and geometry ones only with their stages
+        for (int i = 0; i < VKR_NSTATS; i++) {
+            uint32_t b = vkr_stat_bit[i];
+            if ((b & (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT | VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT)) && !g_vk.tess) continue;
+            if ((b & (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)) && !g_vk.geometry) continue;
+            g_vk.stat_bits |= b;
+        }
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
-    VKR_LOG("[vk] device %s (Vulkan %u.%u.%u, driver %#x): host-pointer import %s (alignment %llu), depth clip control %d, uint8 indices %d, custom border colors %d, ASTC %d, BC %d",
+    VKR_LOG("[vk] device %s (Vulkan %u.%u.%u, driver %#x): host-pointer import %s (alignment %llu), depth clip control %d, uint8 indices %d, custom border colors %d, ASTC %d, BC %d%s, tessellation %d, transform feedback %d (queries %d, draws %d)",
             g_vk.props.deviceName, VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion), VK_API_VERSION_PATCH(g_vk.props.apiVersion),
-            g_vk.props.driverVersion, g_vk.emh ? "yes" : "no", (unsigned long long)g_vk.import_align, g_vk.dcc, g_vk.u8, g_vk.cbc, g_vk.astc, g_vk.bc);
+            g_vk.props.driverVersion, g_vk.emh ? "yes" : "no", (unsigned long long)g_vk.import_align, g_vk.dcc, g_vk.u8, g_vk.cbc, g_vk.astc, g_vk.bc, g_vk.bc_off ? " (decoded on the CPU)" : "", g_vk.tess, g_vk.xfb, g_vk.xfb_query, g_vk.xfb_draw);
     return 1;
 }
 
@@ -246,6 +284,11 @@ void vkr_buffer_drop(vkr_buffer *b) {
 void vkr_barrier_all(VkCommandBuffer cb) {
     VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 1, &m, 0, NULL, 0, NULL};
+    vkCmdPipelineBarrier2(cb, &d);
+}
+void vkr_barrier_from(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 src_access) {
+    VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, NULL, src, src_access, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 1, &m, 0, NULL, 0, NULL};
     vkCmdPipelineBarrier2(cb, &d);
 }

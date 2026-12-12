@@ -66,6 +66,7 @@ static char *slurp(const char *path, size_t *n) {
 static const struct { const char *name; int kind; } k_kinds[] = {
     {DMSH_KIND_CBUF, VKR_BIND_CBUF}, {DMSH_KIND_C1, VKR_BIND_C1}, {DMSH_KIND_DRVCB, VKR_BIND_DRVCB}, {DMSH_KIND_SUPPORT, VKR_BIND_SUPPORT},
     {DMSH_KIND_TEX, VKR_BIND_TEX}, {DMSH_KIND_SAMP_TEX, VKR_BIND_SAMP_TEX}, {DMSH_KIND_SAMP, VKR_BIND_SAMP}, {DMSH_KIND_SBUF, VKR_BIND_SBUF}, {DMSH_KIND_IMG, VKR_BIND_IMG},
+    {DMSH_KIND_TBUF, VKR_BIND_TBUF}, {DMSH_KIND_TBIAS, VKR_BIND_TBIAS}, {DMSH_KIND_SBUF_PUSH, VKR_BIND_SBUF_PUSH},
 };
 static int stage_index(const char *s) {   // the reflection's stage name → NVN's stage order
     static const char *n[] = {"vs", "ps", "gs", "hs", "ds", "cs"};
@@ -100,7 +101,31 @@ static vkr_shader *shader_load(const char *key) {
     if (s->stage < 0 || s->stage > VKR_CS) { VKR_LOG("[RED] [vk] shader %s: stage %s is not a stage this replay runs", key, vkr_json_str(j, "stage") ? vkr_json_str(j, "stage") : "?"); ok = 0; }
     s->vk_stage = s->stage >= 0 ? k_vk_stage[s->stage] : VK_SHADER_STAGE_VERTEX_BIT;
     const vkr_json *sc = vkr_json_get(j, "spec_constants");
-    s->depth_spec = sc && sc->n > 0;
+    for (const vkr_json *c = sc ? sc->child : NULL; c; c = c->next) {
+        int id = (int)vkr_json_num(c, "id", -1);
+        if (id == DMSH_VK_SPEC_DEPTH_GL) s->depth_spec = 1;
+        else if (id == DMSH_VK_SPEC_ALPHA_FUNC) s->alpha_spec = 1;
+        else VKR_LOG("[RED] [vk] shader %s: specialization constant %d (%s) is not one this replay sets", key, id, vkr_json_str(c, "name") ? vkr_json_str(c, "name") : "?");
+    }
+    for (const vkr_json *c = vkr_json_get(j, "push_constants") ? vkr_json_get(j, "push_constants")->child : NULL; c; c = c->next) {
+        int off = (int)vkr_json_num(c, "offset", -1);
+        if (off == DMSH_VK_PUSH_ALPHA_REF) s->push_size = DMSH_VK_PUSH_SIZE;
+        else VKR_LOG("[RED] [vk] shader %s: push constant at %d is not one this replay sets", key, off);
+    }
+    // transform feedback: the layout the module captures (dmsh_spv.py xfb), its buffers' strides
+    const vkr_json *tf = vkr_json_get(j, "tf"); int bi = 0;
+    for (const vkr_json *b = tf && tf->type == VKR_J_ARR ? tf->child : NULL; b && bi < 4; b = b->next, bi++)
+        if (b->type == VKR_J_OBJ) { s->tf[bi].stride = (uint32_t)vkr_json_num(b, "stride", 0); s->tf_any |= s->tf[bi].stride != 0; }
+    // tessellation: what the hull's or domain's control section declares (dmsh_tess.control_mode); -1 = not declared
+    for (int k = 0; k < 4; k++) s->tess_mode[k] = -1;
+    const vkr_json *tm = vkr_json_get(j, "tess_mode");
+    if (tm && tm->type == VKR_J_OBJ) {
+        const char *md = vkr_json_str(tm, "mode"), *sp = vkr_json_str(tm, "spacing"), *wd = vkr_json_str(tm, "winding");
+        if (md) s->tess_mode[0] = !strcmp(md, "quads") ? 24 : !strcmp(md, "isolines") ? 25 : 22;                         // SPIR-V Quads, Isolines, Triangles
+        if (sp) s->tess_mode[1] = !strcmp(sp, "fractional_even") ? 2 : !strcmp(sp, "fractional_odd") ? 3 : 1;          // SpacingFractionalEven, SpacingFractionalOdd, SpacingEqual
+        if (vkr_json_get(tm, "point_mode")) s->tess_mode[2] = vkr_json_num(tm, "point_mode", 0) != 0;
+        if (wd) s->tess_mode[3] = !strcmp(wd, "cw") ? 4 : 5;                                                              // VertexOrderCw, VertexOrderCcw
+    }
     const vkr_json *bl = vkr_json_get(j, "bindings");
     s->b = calloc(bl && bl->n ? (size_t)bl->n : 1, sizeof *s->b);
     for (const vkr_json *b = bl ? bl->child : NULL; b && ok; b = b->next) {
@@ -115,6 +140,7 @@ static vkr_shader *shader_load(const char *key) {
         o->type = (VkDescriptorType)(int)vkr_json_num(vk, "vk_type", -1); o->count = (int)vkr_json_num(vk, "count", 1);
         o->view_type = view_type_of(vkr_json_str(b, "msl_type"));
         o->samp = -1; o->rw = vkr_json_get(b, "rw") && vkr_json_num(b, "rw", 0) != 0;
+        o->off = (int)vkr_json_num(b, "off", -1);
         if (o->kind == VKR_BIND_SBUF && !vkr_json_get(b, "reg")) o->reg = -1;   // a storage buffer the reflection placed in no slot
         if (vkr_json_str(vk, "sampler_of")) {   // the sampler half of a combined image sampler: the texture's binding is the descriptor, this one says where its sampler comes from
             int sep = o->kind == VKR_BIND_SAMP ? o->reg : -1;
@@ -146,6 +172,7 @@ static vkr_shader *shader_load(const char *key) {
         VkResult r = vkCreateShaderModule(g_vk.dev, &ci, NULL, &s->mod);
         if (r) { VKR_LOG("[RED] [vk] shader %s: vkCreateShaderModule %d", key, r); ok = 0; }
     } else VKR_LOG("[RED] [vk] shader %s: its reflection is not one this replay reads", key);
+    if (ok && s->stage == 4) { s->spv = (uint32_t *)spv; s->nspv = ns / 4; spv = NULL; }   // the domain's words: each program sets its execution modes (prog_tess)
     free(spv);
     n->bad = !ok;
     return ok ? s : NULL;
@@ -163,6 +190,40 @@ static int view_type_of(const char *t) {
     };
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (!strncmp(t, k[i].p, strlen(k[i].p))) return k[i].vt;
     return -1;
+}
+
+// ---------- tessellation ----------
+// NVN keeps the tessellation fields (domain, spacing, winding, point mode) in the hull's and the domain's control sections; a field the domain declares wins, then the hull's, then
+// the default (triangles, equal spacing, counter-clockwise, no points: dmsh_tess.control_mode, as the SDK resolves them). The translator writes fixed ones into the domain module, so
+// each program gets its own domain module with the resolved fields as its execution modes. Windings are as GL has them: the pipeline takes the lower-left domain origin
+static int is_tess_mode(uint32_t m) { return m == 22 || m == 24 || m == 25 || (m >= 1 && m <= 5) || m == 10; }
+static VkShaderModule prog_tess(vkr_prog *p) {
+    const vkr_shader *hs = p->sh[3], *ds = p->sh[4];
+    int f[4] = {22, 1, 0, 5};
+    for (int k = 0; k < 4; k++) { if (hs && hs->tess_mode[k] >= 0) f[k] = hs->tess_mode[k]; if (ds->tess_mode[k] >= 0) f[k] = ds->tess_mode[k]; }
+    p->tess_domain = f[0]; p->tess_spacing = f[1]; p->tess_point = f[2]; p->tess_cw = f[3] == 4;
+    if (!ds->spv || ds->nspv < 5) return VK_NULL_HANDLE;
+    uint32_t *w = malloc((ds->nspv + 16) * 4), n = 5, entry = 0; size_t at = 0;
+    memcpy(w, ds->spv, 20);
+    for (size_t i = 5; i < ds->nspv; ) {
+        uint32_t wc = ds->spv[i] >> 16, op = ds->spv[i] & 0xffff;
+        if (!wc || i + wc > ds->nspv) { free(w); return VK_NULL_HANDLE; }
+        if (op == 15 && !entry) entry = ds->spv[i + 2];                                                     // OpEntryPoint
+        if (op == 16 && wc >= 3 && is_tess_mode(ds->spv[i + 2])) { i += wc; continue; }                    // OpExecutionMode of a tessellation field: replaced
+        memcpy(w + n, ds->spv + i, wc * 4); n += wc;
+        if (op == 15) at = n;                                                                               // the new modes go right after the entry point
+        i += wc;
+    }
+    if (!at || !entry) { free(w); return VK_NULL_HANDLE; }
+    uint32_t modes[4] = {(uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[3], 10}, nm = f[2] ? 4 : 3;
+    memmove(w + at + 3 * nm, w + at, (n - at) * 4);
+    for (uint32_t k = 0; k < nm; k++) { w[at + 3 * k] = 3u << 16 | 16; w[at + 3 * k + 1] = entry; w[at + 3 * k + 2] = modes[k]; }
+    n += 3 * nm;
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)n * 4, w};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g_vk.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE;
+    free(w);
+    return m;
 }
 
 // ---------- programs ----------
@@ -188,7 +249,16 @@ vkr_prog *vkr_prog_get(const prog_t *pt) {
     int gfx = p->sh[0] || p->sh[1] || p->sh[2] || p->sh[3] || p->sh[4];
     if (ok && p->sh[VKR_CS] && gfx) { VKR_LOG("[RED] [vk] program %llu holds a compute shader and graphics stages: not replayed", (unsigned long long)pt->serial); ok = 0; }
     if (ok && !p->sh[VKR_CS] && !p->sh[0]) { VKR_LOG("[RED] [vk] program %llu has no vertex shader: mesh programs are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
-    if (ok && (p->sh[3] || p->sh[4])) { VKR_LOG("[RED] [vk] program %llu: tessellation stages are not replayed yet", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && (p->sh[3] || p->sh[4]) && !g_vk.tess) { VKR_LOG("[RED] [vk] program %llu has tessellation stages and the device no tessellationShader feature: not drawn", (unsigned long long)pt->serial); ok = 0; }
+    // A domain shader with no hull: NVN then tessellates with the levels of SetInner/OuterTessellationLevels, which the record layer does not record (hle_nvn.c has no such entry),
+    // and Vulkan needs a hull stage to give them. The Metal replay skips these draws too (nvn_tess.inc); a pass-through hull waits for the levels to be recorded
+    if (ok && p->sh[4] && !p->sh[3]) { VKR_LOG("[RED] [vk] program %llu: a domain shader with no hull shader (the default tessellation levels are not recorded): not drawn", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && p->sh[3] && !p->sh[4]) { VKR_LOG("[RED] [vk] program %llu: a hull shader with no domain shader: not drawn", (unsigned long long)pt->serial); ok = 0; }
+    if (ok && p->sh[4] && !(p->ds_mod = prog_tess(p))) { VKR_LOG("[RED] [vk] program %llu: its domain shader's execution modes could not be set", (unsigned long long)pt->serial); ok = 0; }
+    {   // transform feedback is captured by the last stage before the rasterizer
+        const vkr_shader *last = p->sh[2] ? p->sh[2] : p->sh[4] ? p->sh[4] : p->sh[0];
+        if (last && last->tf_any) { p->tf_any = 1; for (int b = 0; b < 4; b++) p->tf_stride[b] = last->tf[b].stride; }
+    }
     if (ok && p->sh[2] && !g_vk.geometry) { VKR_LOG("[RED] [vk] program %llu has a geometry shader and the device no geometryShader feature: not drawn", (unsigned long long)pt->serial); ok = 0; }
     if (!ok) return NULL;
     // one set layout per stage set; the sets between hold the empty layout
@@ -216,7 +286,10 @@ vkr_prog *vkr_prog_get(const prog_t *pt) {
         free(lb);
     }
     if (ok) {
-        VkPipelineLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, (uint32_t)nset, layouts, 0, NULL};
+        // the push constant block: the pixel shader's alpha test reference (DMSH_VK_PUSH_ALPHA_REF)
+        VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, DMSH_VK_PUSH_SIZE};
+        int push = p->sh[1] && p->sh[1]->push_size;
+        VkPipelineLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, (uint32_t)nset, layouts, push ? 1u : 0u, push ? &pr : NULL};
         if (vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &p->layout)) ok = 0;
     }
     p->ok = ok;

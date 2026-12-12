@@ -1,0 +1,5 @@
+#version 450
+// t_vk_pass.c: each word of a storage buffer's first half, doubled plus one, into its second half
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer B { uint v[128]; } b;
+void main() { uint i = gl_GlobalInvocationID.x; b.v[64 + i] = b.v[i] * 2u + 1u; }

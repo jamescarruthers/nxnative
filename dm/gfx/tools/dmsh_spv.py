@@ -10,6 +10,9 @@
 #   init_outputs        a vertex or domain shader's generic outputs start as (0, 0, 0, 1), what an unwritten component reads on Maxwell (dmsh_entry.vs_init)
 #   pad_outputs         outputs its paired pixel shaders read and it does not write, (0, 0, 0, 1) (dmsh_build.py vs_pad)
 #   depth_spec          the GL depth rewrite under specialization constant DMSH_VK_SPEC_DEPTH_GL (dmsh_entry.vs_depth's two entry points as one module)
+#   alpha_test          a pixel shader's alpha test: compare function DMSH_VK_SPEC_ALPHA_FUNC, reference a push constant (dmsh_alpha.py's test, which Metal adds as an entry point)
+#   xfb                 transform feedback (VK_EXT_transform_feedback) from the job's layout (dmsh_build.py tf_layout): the Xfb execution mode and each captured output's buffer, stride
+#                       and offset; a capture of part of an output, or of one the shader does not write, through an output of its own (dmsh_build.py vs_tf's stores)
 #   renumber            every resource in its stage's descriptor set at dense bindings, with the word offsets of both literals in the reflection
 # The job preparation (job_for, vertex_ab, tf_layout, early_fragment_tests, ps_omap, record_index) and spv_single_lane are dmsh_build.py's own functions, lifted from its source without
 # running it (lifted): dmsh_build.py builds when imported, and it is part of DMSH_CHAIN, which the Vulkan version takes in whole.
@@ -81,7 +84,11 @@ OP_CONSTANT_TRUE, OP_CONSTANT_FALSE, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_SPEC
 OP_FUNCTION, OP_FUNCTION_END, OP_VARIABLE, OP_TEXEL_POINTER, OP_LOAD, OP_STORE, OP_ACCESS_CHAIN, OP_IB_ACCESS_CHAIN = 54, 56, 59, 60, 61, 62, 65, 66
 OP_DECORATE, OP_MEMBER_DECORATE, OP_COMPOSITE_EXTRACT, OP_COPY_OBJECT, OP_SAMPLED_IMAGE, OP_IMAGE, OP_BITCAST, OP_FMUL, OP_SELECT = 71, 72, 81, 83, 86, 100, 124, 133, 169
 OP_LABEL, OP_RETURN, OP_EMIT_VERTEX, OP_EMIT_STREAM_VERTEX = 248, 253, 218, 220
+OP_SPEC_CONSTANT, OP_COMPOSITE_CONSTRUCT, OP_IEQUAL, OP_LOGICAL_NOT, OP_SELECTION_MERGE, OP_BRANCH_CONDITIONAL, OP_KILL = 50, 80, 170, 168, 247, 250, 252
+OP_FORD_EQUAL, OP_FUNORD_NOT_EQUAL, OP_FORD_LESS, OP_FORD_GREATER, OP_FORD_LESS_EQUAL, OP_FORD_GREATER_EQUAL = 180, 183, 184, 186, 188, 190
 DEC_SPEC_ID, DEC_BLOCK, DEC_BUFFER_BLOCK, DEC_BUILTIN, DEC_LOCATION, DEC_COMPONENT, DEC_BINDING, DEC_SET = 1, 2, 3, 11, 30, 31, 33, 34
+DEC_INDEX, DEC_OFFSET, DEC_XFB_BUFFER, DEC_XFB_STRIDE = 32, 35, 36, 37
+CAP_TRANSFORM_FEEDBACK, MODE_XFB = 53, 11
 DEC_FLAT, DEC_NOPERSPECTIVE, DEC_PATCH, DEC_CENTROID, DEC_SAMPLE = 14, 13, 15, 16, 17
 SC_UNIFORM_CONSTANT, SC_INPUT, SC_UNIFORM, SC_OUTPUT, SC_FUNCTION, SC_PUSH, SC_STORAGE = 0, 1, 2, 3, 7, 9, 12
 GLSL_FMIN, GLSL_FMAX, GLSL_FCLAMP, GLSL_FMA, GLSL_NMIN, GLSL_NMAX, GLSL_NCLAMP = 37, 40, 43, 50, 79, 80, 81
@@ -335,6 +342,105 @@ def depth_spec(m, stage):
     if stage == 'gs': n = _insert_in_functions(m, set(m.functions()), {OP_EMIT_VERTEX, OP_EMIT_STREAM_VERTEX}, code)
     else: n = _insert_in_functions(m, {fid}, {OP_RETURN}, code)
     return n > 0
+
+
+def alpha_test(m):
+    """The alpha test of a pixel shader (dmsh_alpha.py's dm_alpha_pass): at every return of the entry point, colour 0's alpha (the float vec4 output at location 0, index 0) is compared
+    with the reference, a float push constant at DMSH_VK_PUSH_ALPHA_REF, by the function DMSH_VK_SPEC_ALPHA_FUNC (a uint specialization constant, NVN_ALPHA_FUNC_*, default 8 =
+    always: a pipeline without the test folds it away), and the fragment is killed when it fails. → whether the module has it (not when colour 0 is not a float vec4)"""
+    defs = m.defs(); col = None
+    for v in (x for x in m.of(OP_VARIABLE) if x[3] == SC_OUTPUT):
+        if m.decoration(v[2], DEC_LOCATION) == [0] and (m.decoration(v[2], DEC_INDEX) or [0]) == [0] and scalar_kind(defs, pointee(m, defs, v[1])) == ('float', 4, 32): col = v[2]
+    if col is None: return False
+    f32 = m.type_(OP_TYPE_FLOAT, 32); u32 = m.type_(OP_TYPE_INT, 32, 0); i32 = m.type_(OP_TYPE_INT, 32, 1); boolean = m.type_(OP_TYPE_BOOL)
+    pf_out = m.type_(OP_TYPE_POINTER, SC_OUTPUT, f32); pf_push = m.type_(OP_TYPE_POINTER, SC_PUSH, f32)
+    block = m.new_id(); m.declare([OP_TYPE_STRUCT, block, f32])
+    m.annotate([OP_DECORATE, block, DEC_BLOCK]); m.annotate([OP_MEMBER_DECORATE, block, 0, DEC_OFFSET, VK['VK_PUSH_ALPHA_REF']])
+    pblock = m.type_(OP_TYPE_POINTER, SC_PUSH, block)
+    push = m.new_id(); m.declare([OP_VARIABLE, pblock, push, SC_PUSH])
+    func = m.new_id(); m.declare([OP_SPEC_CONSTANT, u32, func, 8])
+    m.annotate([OP_DECORATE, func, DEC_SPEC_ID, VK['VK_SPEC_ALPHA_FUNC']])
+    for i, nm in ((func, 'dm_alpha_func'), (push, 'dm_alpha'), (block, 'dm_alpha_T')):
+        m.insert_before({OP_DECORATE, OP_MEMBER_DECORATE} | TYPE_OPS | CONST_OPS | {OP_VARIABLE}, [OP_NAME, i] + string_words(nm))
+    c0, c3 = m.constant(i32, 0), m.constant(i32, 3)
+    fn = {k: m.constant(u32, k) for k in range(1, 8)}
+    true = next((x[2] for x in m.of(OP_CONSTANT_TRUE) if x[1] == boolean), None)
+    if true is None: true = m.new_id(); m.declare([OP_CONSTANT_TRUE, boolean, true])
+    false = next((x[2] for x in m.of(OP_CONSTANT_FALSE) if x[1] == boolean), None)
+    if false is None: false = m.new_id(); m.declare([OP_CONSTANT_FALSE, boolean, false])
+    cmp = {2: OP_FORD_LESS, 3: OP_FORD_EQUAL, 4: OP_FORD_LESS_EQUAL, 5: OP_FORD_GREATER, 6: OP_FUNORD_NOT_EQUAL, 7: OP_FORD_GREATER_EQUAL}
+
+    def code():
+        pa, a, pr, r, kill, merge, fail = (m.new_id() for _ in range(7))
+        out = [[OP_ACCESS_CHAIN, pf_out, pa, col, c3], [OP_LOAD, f32, a, pa], [OP_ACCESS_CHAIN, pf_push, pr, push, c0], [OP_LOAD, f32, r, pr]]
+        ok = true   # always, and any value that is not a function
+        for k in (7, 6, 5, 4, 3, 2, 1):
+            t, is_k, sel = (m.new_id() if k > 1 else None), m.new_id(), m.new_id()
+            out += ([[cmp[k], boolean, t, a, r]] if k > 1 else []) + [[OP_IEQUAL, boolean, is_k, func, fn[k]], [OP_SELECT, boolean, sel, is_k, t if k > 1 else false, ok]]
+            ok = sel
+        return out + [[OP_LOGICAL_NOT, boolean, fail, ok], [OP_SELECTION_MERGE, merge, 0], [OP_BRANCH_CONDITIONAL, fail, kill, merge], [OP_LABEL, kill], [OP_KILL], [OP_LABEL, merge]]
+    _, fid, _, _ = m.entry()
+    return _insert_in_functions(m, {fid}, {OP_RETURN}, code) > 0
+
+
+def xfb(m, stage, tf):
+    """Transform feedback (VK_EXT_transform_feedback) of the last stage before the rasterizer, from the job's layout (dmsh_build.py tf_layout, dmsh_ampere.transform_feedback): per buffer
+    its stride and the outputs it captures in order, each [location, first component, components]. An output captured whole is decorated in place (XfbBuffer, XfbStride, Offset); a part
+    of one, or one the shader does not write (0, and 1.0 for w, as dmsh_build.py vs_tf stores), goes through an output of its own at a free location, written at every return (vertex,
+    domain) or before every emitted vertex (geometry). → [[buffer, location, offset, components, 'whole' | 'copy']]"""
+    bufs = [(b, e) for b, e in enumerate(tf or []) if e]
+    if not bufs: return []
+    defs = m.defs()
+    outs = {}
+    for v in (x for x in m.of(OP_VARIABLE) if x[3] == SC_OUTPUT):
+        loc = m.decoration(v[2], DEC_LOCATION); k = scalar_kind(defs, pointee(m, defs, v[1]))
+        if loc is not None and k and k[0] == 'float' and k[2] == 32 and (m.decoration(v[2], DEC_COMPONENT) or [0]) == [0]: outs[loc[0]] = (v[2], k[1])
+    used = {m.decoration(v[2], DEC_LOCATION)[0] for v in m.of(OP_VARIABLE) if v[3] == SC_OUTPUT and m.decoration(v[2], DEC_LOCATION) is not None}
+    f32 = m.type_(OP_TYPE_FLOAT, 32); i32 = m.type_(OP_TYPE_INT, 32, 1)
+    taken, copies, report = set(), [], []
+    for b, e in bufs:
+        off = 0
+        for loc, start, n in e['outputs']:
+            have = outs.get(loc)
+            if have and start == 0 and n == have[1] and have[0] not in taken:
+                taken.add(have[0])
+                for d, lit in ((DEC_XFB_BUFFER, b), (DEC_XFB_STRIDE, e['stride']), (DEC_OFFSET, off)): m.annotate([OP_DECORATE, have[0], d, lit])
+                report.append([b, loc, off, n, 'whole'])
+            else:
+                free = next((x for x in range(32) if x not in used), None)
+                if free is None: raise ValueError(f'transform feedback: no free output location for a capture of location {loc} (buffer {b})')
+                used.add(free)
+                ty = f32 if n == 1 else m.type_(OP_TYPE_VECTOR, f32, n)
+                v = m.new_id(); m.declare([OP_VARIABLE, m.type_(OP_TYPE_POINTER, SC_OUTPUT, ty), v, SC_OUTPUT])
+                for d, lit in ((DEC_LOCATION, free), (DEC_XFB_BUFFER, b), (DEC_XFB_STRIDE, e['stride']), (DEC_OFFSET, off)): m.annotate([OP_DECORATE, v, d, lit])
+                m.of(OP_ENTRY)[0].append(v)
+                copies.append((v, ty, have if have else None, start, n))
+                report.append([b, loc, off, n, 'copy'])
+            off += 4 * n
+    pf = m.type_(OP_TYPE_POINTER, SC_OUTPUT, f32)
+    zero, one = m.constant(f32, 0), m.constant(f32, 0x3f800000)
+    comp = {c: m.constant(i32, c) for c in range(4)}
+
+    def code():
+        out = []
+        for v, ty, have, start, n in copies:
+            parts = []
+            for c in range(start, start + n):
+                if have and c < have[1]:
+                    p, x = m.new_id(), m.new_id(); out += [[OP_ACCESS_CHAIN, pf, p, have[0], comp[c]], [OP_LOAD, f32, x, p]]; parts.append(x)
+                else: parts.append(one if c == 3 else zero)
+            if n == 1: out.append([OP_STORE, v, parts[0]])
+            else: x = m.new_id(); out += [[OP_COMPOSITE_CONSTRUCT, ty, x, *parts], [OP_STORE, v, x]]
+        return out
+    if copies:
+        _, fid, _, _ = m.entry()
+        if stage == 'gs': _insert_in_functions(m, set(m.functions()), {OP_EMIT_VERTEX, OP_EMIT_STREAM_VERTEX}, code)
+        else: _insert_in_functions(m, {fid}, {OP_RETURN}, code)
+    if CAP_TRANSFORM_FEEDBACK not in {x[1] for x in m.of(OP_CAPABILITY)}: m.insert_before({OP_CAPABILITY}, [OP_CAPABILITY, CAP_TRANSFORM_FEEDBACK])
+    _, fid, _, _ = m.entry()
+    if not any(x[1] == fid and x[2] == MODE_XFB for x in m.of(OP_EXEC_MODE)):   # right after the entry point (the execution modes come next, before any debug instruction)
+        at = next(k for k, x in enumerate(m.ins) if x[0] == OP_ENTRY); m.ins.insert(at + 1, [OP_EXEC_MODE, fid, MODE_XFB])
+    return report
 
 
 def generic_outputs(m):   # {location: variable id} of the stage's vec4 outputs with a location
@@ -612,6 +718,8 @@ def convert(key, stage, spv, res, job=None, pad=(), ns=None):
     if stage in ('vs', 'ds'): rew['init_outputs'] = init_outputs(m)
     if stage == 'vs' and pad: rew['pad_outputs'] = pad_outputs(m, pad)
     rew['depth_spec'] = depth_spec(m, stage) if stage in ('vs', 'ds', 'gs') else False
+    rew['alpha_test'] = alpha_test(m) if stage == 'ps' else False
+    rew['xfb'] = xfb(m, stage, job.get('tf')) if stage in ('vs', 'ds', 'gs') else []
     rew['pruned'] = prune_capabilities(m)
     renumber(m, stage)
     uses = _uses(m, {x[2] for x in m.of(OP_VARIABLE)})
@@ -625,7 +733,9 @@ def convert(key, stage, spv, res, job=None, pad=(), ns=None):
     c1 = job.get('c1', '')
     refl = {'key': key + VK['VK_SUFFIX'], 'vk_format': VK['VK_FORMAT'], 'chain': dmsh_chain.version(), 'vk_chain': vk_version(), 'dm_ctl': key, 'stage': stage,
             'entry': entry, 'execution_model': model, 'execution_modes': modes,
-            'spec_constants': [{'id': VK['VK_SPEC_DEPTH_GL'], 'name': 'depth_gl', 'type': 'bool', 'default': False}] if rew['depth_spec'] else [],
+            'spec_constants': ([{'id': VK['VK_SPEC_DEPTH_GL'], 'name': 'depth_gl', 'type': 'bool', 'default': False}] if rew['depth_spec'] else []) +
+                              ([{'id': VK['VK_SPEC_ALPHA_FUNC'], 'name': 'alpha_func', 'type': 'uint', 'default': 8}] if rew['alpha_test'] else []),
+            'push_constants': [{'name': 'alpha_ref', 'offset': VK['VK_PUSH_ALPHA_REF'], 'type': 'float'}] if rew['alpha_test'] else [],
             'threadgroup_size': modes.get('LocalSize') or job.get('local'), 'c1': c1, 'notes': res.get('notes', []) + (['not in the answer table, queries use defaults'] if job.get('no_facts') else []),
             'drv_reads': dr, 'drv_unfillable': dmsh_reflect.unfillable(dr, stage), 'bindings': binds,
             'inputs': ins, 'outputs': outs, 'builtins_in': bin_, 'builtins_out': bout,

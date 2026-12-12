@@ -119,6 +119,31 @@ class Rewrites(unittest.TestCase):
     def test_int_inputs(self):
         self.assertEqual(dmsh_spv.int_inputs(Module(glsl('vs', VS))), {1: 'uint'})
 
+    def test_alpha_test(self):
+        m = Module(glsl('ps', PS))
+        self.assertTrue(dmsh_spv.alpha_test(m))
+        spec = [x for x in m.of(dmsh_spv.OP_DECORATE) if x[2] == dmsh_spv.DEC_SPEC_ID]
+        self.assertEqual([x[3] for x in spec], [dmsh_spv.VK['VK_SPEC_ALPHA_FUNC']])
+        self.assertEqual(len(m.of(dmsh_spv.OP_KILL)), 1)   # one test before main's one return
+        self.assertEqual(len([x for x in m.of(dmsh_spv.OP_VARIABLE) if x[3] == 9]), 1)   # the PushConstant reference
+        dmsh_spv.validate(m.bytes(), 'alpha')
+        # no colour output 0, no test
+        self.assertFalse(dmsh_spv.alpha_test(Module(glsl('ps', '#version 450\nlayout(location = 1) out vec4 o;\nvoid main() { o = vec4(1.0); }\n'))))
+
+    def test_xfb(self):
+        m = Module(glsl('vs', VS))
+        # buffer 0 takes output 0 whole; buffer 1 takes components 1-2 of output 0 and component 0 of a location the shader does not write (captured as 0)
+        tf = [{'stride': 16, 'outputs': [[0, 0, 4]]}, {'stride': 12, 'outputs': [[0, 1, 2], [7, 0, 1]]}, [], []]
+        got = dmsh_spv.xfb(m, 'vs', tf)
+        self.assertEqual([g[0] for g in got], [0, 1, 1])
+        self.assertEqual([g[2:] for g in got], [[0, 4, 'whole'], [0, 2, 'copy'], [8, 1, 'copy']])
+        self.assertIn(dmsh_spv.CAP_TRANSFORM_FEEDBACK, [x[1] for x in m.of(dmsh_spv.OP_CAPABILITY)])
+        self.assertTrue(any(x[2] == dmsh_spv.MODE_XFB for x in m.of(dmsh_spv.OP_EXEC_MODE)))
+        strides = {x[3] for x in m.of(dmsh_spv.OP_DECORATE) if x[2] == dmsh_spv.DEC_XFB_STRIDE}
+        self.assertEqual(strides, {16, 12})
+        dmsh_spv.validate(m.bytes(), 'xfb')
+        self.assertEqual(dmsh_spv.xfb(Module(glsl('vs', VS)), 'vs', None), [])
+
     def test_prune_capabilities(self):
         m = Module(glsl('cs', '#version 450\nlayout(local_size_x = 64) in;\nlayout(set = 0, binding = 0) buffer B { float v[]; } b;\n'
                         'void main() { b.v[gl_GlobalInvocationID.x] *= 2.0; }\n'))
@@ -163,7 +188,10 @@ class Convert(unittest.TestCase):
         self.assertTrue(all(b['vk']['set'] == dmsh_spv.VK['VK_SET_PS'] for b in refl['bindings']))
         self.assertEqual([(i['location'], i['type'], i.get('flat', False)) for i in refl['inputs']], [(0, 'float', False), (2, 'int', True)])
         self.assertEqual(refl['frag_out_map'], 15)
-        self.assertEqual(refl['spec_constants'], [])
+        # colour output 0 carries the alpha test: its function a specialization constant (default always), its reference a push constant
+        self.assertEqual(refl['spec_constants'], [{'id': dmsh_spv.VK['VK_SPEC_ALPHA_FUNC'], 'name': 'alpha_func', 'type': 'uint', 'default': 8}])
+        self.assertEqual(refl['push_constants'], [{'name': 'alpha_ref', 'offset': dmsh_spv.VK['VK_PUSH_ALPHA_REF'], 'type': 'float'}])
+        self.assertTrue(refl['rewrites']['alpha_test'])
 
     def test_wrong_stage(self):
         with self.assertRaises(ValueError): dmsh_spv.convert('k', 'ps', glsl('vs', VS), VS_RES)

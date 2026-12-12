@@ -15,7 +15,7 @@ void *vkr_pool_take_writes(size_t *n);
 void vkr_pool_writes_done(void *w, size_t n);
 int vkr_pools_copying(void);
 
-typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr, value; } post_op;   // kind 0 event, 1 counter (value, timestamp), 2 timestamp only, VKR_Q_* queries
+typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr, value; uint64_t *ctr; int which; } post_op;   // kind 0 event, 1 counter (value, timestamp), 2 timestamp only, VKR_Q_* queries (ctr: the NVN queue's counters, which: VKR_C_*)
 typedef struct { VkDescriptorPool *p; uint32_t n, cap; } pool_list;
 struct vkr_sub {
     VkCommandPool cpool; VkCommandBuffer cb; uint64_t fence;
@@ -26,7 +26,7 @@ struct vkr_sub {
     void *writes; size_t nwrites;
     void (*done)(void *); void *done_arg;   // a present's own completion work
     VkSemaphore wait_bin, sig_bin;          // a present to a swapchain: the image's acquire, and what its present waits for
-    VkQueryPool qpool; uint32_t qn;         // occlusion queries: the pool (made at first use, kept with the submission) and how many this use took
+    VkQueryPool qpool[VKR_NQP]; uint32_t qn[VKR_NQP];   // queries of each kind (VKR_QP_*): the pool (made at first use, kept with the submission) and how many this use took
     struct vkr_sub *next;
 };
 
@@ -41,16 +41,32 @@ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static vkr_sub *g_pend_head, *g_pend_tail;
 static uint64_t g_last;                     // the fence of the most recent commit
 static _Atomic uint64_t g_done;             // completed and published
-typedef struct dead_buf { VkBuffer b; VkDeviceMemory m; uint64_t fence; struct dead_buf *next; } dead_buf;
+typedef struct dead_buf { VkBuffer b; VkDeviceMemory m; void *host; uint64_t fence; struct dead_buf *next; } dead_buf;   // host: host memory the completion thread may still write
 static dead_buf *g_dead_bufs;
 static int g_up;
 
 static void *completion_thread(void *arg);
+// Process exit: the completion thread stops before the exit handlers run. The Vulkan loader, the driver and any layer were loaded (and registered their static destructors) before
+// this handler was, so it runs first: a completion thread still calling Vulkan while the validation layer's destructors ran crashed the Linux tests at exit, about one run in forty
+// (in sub_recycle, after the test's last wait had returned). It finishes what is in flight unless that does not complete within a second (a lost device, a test gate left shut)
+static int g_stop, g_thread_done;
+static pthread_t g_thread;
+static void submit_shutdown(void) {
+    pthread_mutex_lock(&g_mu);
+    g_stop = 1; pthread_cond_broadcast(&g_cv);
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 2;
+    while (!g_thread_done) if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) == ETIMEDOUT) break;
+    int done = g_thread_done;
+    pthread_mutex_unlock(&g_mu);
+    if (done) pthread_join(g_thread, NULL);
+    else VKR_LOG("[RED] [vk] process exit: the completion thread did not stop within 2 s (a submission that never completes); exiting with it running");
+}
 void vkr_submit_init(void) {
     VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti, 0};
     if (vkCreateSemaphore(g_vk.dev, &si, NULL, &g_tl) || vkCreateSemaphore(g_vk.dev, &si, NULL, &g_gate)) { VKR_LOG("[RED] [vk] no timeline semaphore"); return; }
-    pthread_t t; pthread_create(&t, NULL, completion_thread, NULL); pthread_detach(t);
+    if (pthread_create(&g_thread, NULL, completion_thread, NULL)) { VKR_LOG("[RED] [vk] no completion thread"); return; }
+    atexit(submit_shutdown);
     g_up = 1;
 }
 
@@ -74,7 +90,7 @@ static void sub_recycle(vkr_sub *s) {
     // scratch: keep the first block, drop the rest (a large upload's block is not kept for ever)
     for (uint32_t i = 1; i < s->nscr; i++) vkr_buffer_drop(&s->scr[i]);
     s->nscr = s->nscr ? 1 : 0; s->scr_at = 0;
-    if (s->qn) { vkResetQueryPool(g_vk.dev, s->qpool, 0, s->qn); s->qn = 0; }   // host reset (hostQueryReset): ready for the submission's next use
+    for (int k = 0; k < VKR_NQP; k++) if (s->qn[k]) { vkResetQueryPool(g_vk.dev, s->qpool[k], 0, s->qn[k]); s->qn[k] = 0; }   // host reset (hostQueryReset): ready for the submission's next use
     s->npost = 0; s->ntex = 0; s->writes = NULL; s->nwrites = 0; s->done = NULL; s->done_arg = NULL; s->wait_bin = s->sig_bin = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_mu); s->next = g_free; g_free = s; pthread_mutex_unlock(&g_mu);
 }
@@ -129,18 +145,26 @@ static uint64_t sub_close(void) {
 void vkr_queue_idle(void) { pthread_mutex_lock(&g_queue_mu); vkQueueWaitIdle(g_vk.queue); pthread_mutex_unlock(&g_queue_mu); }
 
 // ---------- the completion thread ----------
-static uint64_t g_samples;   // the queue's samples-passed counter (NVN: zeroed by ResetCounter, every counted draw adds to it); completion thread only, so in submission order
 static void run_post(vkr_sub *s) {
     if (s->writes) vkr_pool_writes_done(s->writes, s->nwrites);
     uint64_t ts = nvn_timestamp_from_ns(guest_ns());
     for (uint32_t i = 0; i < s->npost; i++) {
         post_op *o = &s->post[i];
+        // an NVN queue's counters (vkr.h VKR_C_*: NVN zeroes one at ResetCounter, every counted draw adds to it); the completion thread only, so in submission order
         if (o->kind == VKR_Q_SEGMENT) {
-            uint64_t n = 0;
-            VkResult r = vkGetQueryPoolResults(g_vk.dev, (VkQueryPool)(uintptr_t)o->addr, o->v, 1, sizeof n, &n, sizeof n, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            if (r) VKR_RED_ONCE("an occlusion query's result: %d", r); else g_samples += n;
-        } else if (o->kind == VKR_Q_ZERO) g_samples = 0;
-        else if (o->kind == VKR_Q_REPORT) { uint64_t rec[2] = {g_samples, ts}; memcpy((void *)(uintptr_t)o->addr, rec, 16); }
+            // an occlusion query's one result; a transform feedback stream query's two (primitives written, needed); a statistics query's one per bit of g_vk.stat_bits, lowest first
+            uint64_t n[VKR_NSTATS] = {0};
+            VkResult r = vkGetQueryPoolResults(g_vk.dev, (VkQueryPool)(uintptr_t)o->addr, o->v, 1, sizeof n, n, sizeof n, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (r) VKR_RED_ONCE("a query's result: %d", r);
+            else if (o->which == VKR_C_STAT0) {
+                for (int i = 0; i < VKR_NSTATS; i++) {
+                    uint32_t b = vkr_stat_bit[i];
+                    if (b & g_vk.stat_bits) o->ctr[VKR_C_STAT0 + i] += n[__builtin_popcount(g_vk.stat_bits & (b - 1))];
+                }
+                o->ctr[VKR_C_PRIM_GEN] += n[__builtin_popcount(g_vk.stat_bits & (VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT - 1))];
+            } else o->ctr[o->which] += n[0];
+        } else if (o->kind == VKR_Q_ZERO) o->ctr[o->which] = 0;
+        else if (o->kind == VKR_Q_REPORT) { uint64_t rec[2] = {o->ctr[o->which], ts}; memcpy((void *)(uintptr_t)o->addr, rec, 16); }
         else if (o->kind == 0) {
             _Atomic uint32_t *w = (_Atomic uint32_t *)o->val;
             if (o->mode == 1) atomic_fetch_add_explicit(w, o->v, memory_order_release); else atomic_store_explicit(w, o->v, memory_order_release);
@@ -157,29 +181,38 @@ static void collect_dead(uint64_t done) {
     dead_buf **p = &g_dead_bufs, *free_list = NULL;
     while (*p) { dead_buf *d = *p; if (d->fence <= done) { *p = d->next; d->next = free_list; free_list = d; } else p = &d->next; }
     pthread_mutex_unlock(&g_mu);
-    while (free_list) { dead_buf *d = free_list; free_list = d->next; if (d->b) vkDestroyBuffer(g_vk.dev, d->b, NULL); if (d->m) vkFreeMemory(g_vk.dev, d->m, NULL); free(d); }
+    while (free_list) { dead_buf *d = free_list; free_list = d->next; if (d->b) vkDestroyBuffer(g_vk.dev, d->b, NULL); if (d->m) vkFreeMemory(g_vk.dev, d->m, NULL); free(d->host); free(d); }
     vkr_tex_collect(done);
 }
+// Each submission in order: its completion's effects, then what it held is released and its pools reset, and only then is its fence published. Every Vulkan call made for a
+// submission is over once its fence is: a thread that waited for the fence (the process's exit among them) never races this thread's calls for it
 static void *completion_thread(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&g_mu);
-        while (!g_pend_head) pthread_cond_wait(&g_cv, &g_mu);
+        while (!g_pend_head && !g_stop) pthread_cond_wait(&g_cv, &g_mu);
         vkr_sub *s = g_pend_head;
         pthread_mutex_unlock(&g_mu);
+        if (!s) break;   // stopping, and nothing left in flight
         VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &g_tl, &s->fence};
         VkResult r;
-        while ((r = vkWaitSemaphores(g_vk.dev, &wi, 1000000000ull)) == VK_TIMEOUT) {}
+        int abandon = 0;
+        while ((r = vkWaitSemaphores(g_vk.dev, &wi, 1000000000ull)) == VK_TIMEOUT) { pthread_mutex_lock(&g_mu); abandon = g_stop; pthread_mutex_unlock(&g_mu); if (abandon) break; }
+        if (abandon) break;   // exiting while a submission does not complete: no more Vulkan calls from this thread
         if (r) VKR_LOG("[RED] [vk] waiting for submission %llu: %d (device lost?)", (unsigned long long)s->fence, r);
         run_post(s);
+        collect_dead(s->fence);
         pthread_mutex_lock(&g_mu);
         g_pend_head = s->next; if (!g_pend_head) g_pend_tail = NULL;
-        atomic_store(&g_done, s->fence);
+        pthread_mutex_unlock(&g_mu);
+        uint64_t fence = s->fence;
+        sub_recycle(s);   // s goes back to the free list here: not touched after
+        pthread_mutex_lock(&g_mu);
+        atomic_store(&g_done, fence);
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
-        collect_dead(s->fence);
-        sub_recycle(s);
     }
+    pthread_mutex_lock(&g_mu); g_thread_done = 1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
     return NULL;
 }
 
@@ -230,20 +263,21 @@ static post_op *post_add(void) {
 }
 void vkr_sub_post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post_op *o = post_add(); o->kind = 0; o->val = val; o->mode = mode; o->v = v; }
 void vkr_sub_post_counter(uint64_t addr, uint64_t value, int timestamp_only) { post_op *o = post_add(); o->kind = timestamp_only ? 2 : 1; o->addr = addr; o->value = value; }
-void vkr_sub_post_query(int kind, VkQueryPool pool, uint32_t idx, uint64_t addr) {
-    post_op *o = post_add(); o->kind = kind; o->v = idx; o->addr = kind == VKR_Q_SEGMENT ? (uint64_t)(uintptr_t)pool : addr;
+void vkr_sub_post_query(int kind, uint64_t *counters, int which, VkQueryPool pool, uint32_t idx, uint64_t addr) {
+    post_op *o = post_add(); o->kind = kind; o->v = idx; o->ctr = counters; o->which = which; o->addr = kind == VKR_Q_SEGMENT ? (uint64_t)(uintptr_t)pool : addr;
 }
 enum { SUB_QUERIES = 4096 };
-int vkr_sub_query(VkQueryPool *pool, uint32_t *idx) {
+int vkr_sub_query(int k, VkQueryPool *pool, uint32_t *idx) {
     vkr_sub *s = g_open; if (!s) { vkr_cb(); s = g_open; }
-    if (!g_vk.host_query_reset) { VKR_RED_ONCE("occlusion queries need hostQueryReset: SAMPLES_PASSED reports 0"); return 0; }
-    if (!s->qpool) {
-        VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, SUB_QUERIES, 0};
-        if (vkCreateQueryPool(g_vk.dev, &ci, NULL, &s->qpool)) { s->qpool = VK_NULL_HANDLE; VKR_RED_ONCE("vkCreateQueryPool failed: SAMPLES_PASSED reports 0"); return 0; }
-        vkResetQueryPool(g_vk.dev, s->qpool, 0, SUB_QUERIES);
+    if (!g_vk.host_query_reset) { VKR_RED_ONCE("queries need hostQueryReset: SAMPLES_PASSED and transform feedback counters report 0"); return 0; }
+    if (!s->qpool[k]) {
+        VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, k == VKR_QP_XFB ? VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT : k == VKR_QP_STAT ? VK_QUERY_TYPE_PIPELINE_STATISTICS :
+                                    VK_QUERY_TYPE_OCCLUSION, SUB_QUERIES, k == VKR_QP_STAT ? g_vk.stat_bits : 0};
+        if (vkCreateQueryPool(g_vk.dev, &ci, NULL, &s->qpool[k])) { s->qpool[k] = VK_NULL_HANDLE; VKR_RED_ONCE("vkCreateQueryPool (kind %d) failed: its counter reports 0", k); return 0; }
+        vkResetQueryPool(g_vk.dev, s->qpool[k], 0, SUB_QUERIES);
     }
-    if (s->qn >= SUB_QUERIES) { VKR_RED_ONCE("more than %d occlusion query segments in one submission: later draws are not counted", SUB_QUERIES); return 0; }
-    *pool = s->qpool; *idx = s->qn++;
+    if (s->qn[k] >= SUB_QUERIES) { VKR_RED_ONCE("more than %d query segments of kind %d in one submission: later draws are not counted", SUB_QUERIES, k); return 0; }
+    *pool = s->qpool[k]; *idx = s->qn[k]++;
     return 1;
 }
 void vkr_sub_hold_tex(vkr_tex *x) {
@@ -252,16 +286,19 @@ void vkr_sub_hold_tex(vkr_tex *x) {
     if (s->ntex == s->ctex) { s->ctex = s->ctex ? 2 * s->ctex : 32; s->tex = realloc(s->tex, s->ctex * sizeof *s->tex); }
     s->tex[s->ntex++] = x->serial;
 }
-void vkr_defer_destroy_buffer(VkBuffer b, VkDeviceMemory m) {
-    if (!b && !m) return;
-    dead_buf *d = calloc(1, sizeof *d); d->b = b; d->m = m;
+static void defer(VkBuffer b, VkDeviceMemory m, void *host) {
+    dead_buf *d = calloc(1, sizeof *d); d->b = b; d->m = m; d->host = host;
     pthread_mutex_lock(&g_mu);
     d->fence = g_last + 1;   // the open submission (or the next one) may still use it: after it, or at once when nothing is in flight
     int now = !g_open && atomic_load(&g_done) >= g_last;
     if (!now) { d->next = g_dead_bufs; g_dead_bufs = d; }
     pthread_mutex_unlock(&g_mu);
-    if (now) { if (b) vkDestroyBuffer(g_vk.dev, b, NULL); if (m) vkFreeMemory(g_vk.dev, m, NULL); free(d); }
+    if (now) { if (b) vkDestroyBuffer(g_vk.dev, b, NULL); if (m) vkFreeMemory(g_vk.dev, m, NULL); free(host); free(d); }
 }
+void vkr_defer_destroy_buffer(VkBuffer b, VkDeviceMemory m) { if (b || m) defer(b, m, NULL); }
+// Host memory the completion thread may still write for submissions in flight (a forgotten queue's counters): freed after them. It opens no submission, so any thread may call it
+// (mtl_queue_forget runs on the thread that finalizes the queue, under the submission lock)
+void vkr_defer_free(void *p) { if (p) defer(VK_NULL_HANDLE, VK_NULL_HANDLE, p); }
 
 // ---------- the interface ----------
 void mtl_sub_begin(void) { if (vkr_init() && g_up) sub_open(); }
@@ -272,8 +309,10 @@ uint64_t mtl_sub_commit(void) {
 }
 void mtl_sub_ready(uint64_t ns) { (void)ns; VKR_PARTIAL("mtl_sub_ready", "counter timestamps are taken at completion, not at the submission's GPU start"); }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { vkr_sub_post_event(val, mode, v); }
-void mtl_sub_counter(uint64_t addr, uint32_t type) {   // samples passed goes through vkr_exec.c's queries (VKR_Q_REPORT)
-    if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != 0x10) VKR_RED_ONCE("counter type %u (statistics other than timestamps and samples passed) reports 0", type);
+void mtl_sub_counter(uint64_t addr, uint32_t type) {   // the counters made with queries go through vkr_exec.c (VKR_Q_REPORT): here timestamps, and the ones the device cannot count
+    if (type != NVN_COUNTER_TYPE_TIMESTAMP && type != 0x10)
+        VKR_RED_ONCE("counter type %u reports 0 (%s)", type, type == 0xF ? "ZCULL_STATS: no Vulkan equivalent" : type == 9 ? "TESS_EVALUATION_SHADER_PRIMITIVES: no Vulkan statistic" :
+                     type == 0xE ? "no transform feedback queries on this device" : "no pipelineStatisticsQuery on this device, or its stage");
     vkr_sub_post_counter(addr, 0, 0);
 }
 void mtl_sub_report_value(uint64_t addr, uint32_t v) { vkr_sub_post_counter(addr, v, 0); }
@@ -406,8 +445,7 @@ static void present_done(void *arg) {
         VKR_LOG("[vk] DM_CTL shot: frame %llu %s %s (%ux%u)", (unsigned long long)j->frame, ok ? "saved as" : "[RED] could not be saved as", j->shots[i], j->w, j->h);
     }
     free(j->shots);
-    if (j->b.map) vkUnmapMemory(g_vk.dev, j->b.mem);
-    vkr_defer_destroy_buffer(j->b.buf, j->b.mem);   // its submission has completed: no GPU work uses it
+    vkr_buffer_drop(&j->b);   // only its own submission used it, and that has completed (its fence is published after this)
     free(j);
 }
 static int screen_bpp(VkFormat f) {

@@ -82,7 +82,7 @@ static const vkr_format T[0xA3] = {
     F(0x3E, "RGB10A2UI", A2B10G10R10_UINT_PACK32, U, A2B10G10R10_UINT_PACK32, EXACT, EXACT, ID, 0, NULL),
     F(0x3F, "R11G11B10F", B10G11R11_UFLOAT_PACK32, U, B10G11R11_UFLOAT_PACK32, EXACT, SUBST, ID, 0, NULL),
     F(0x40, "RGB9E5F", E5B9G9R9_UFLOAT_PACK32, U, UNDEFINED, EXACT, NONE, ID, 0, NULL),
-    // DXT / RGTC / BPTC = BC1-7 (Adreno has no BC formats: decompressing on upload is not written, red)
+    // DXT / RGTC / BPTC = BC1-7 (Adreno has no BC formats: BC1-5 and BC7 are then decoded on the CPU at upload, vkr_bc.c; BC6H is not)
     F(0x41, "RGB_DXT1", BC1_RGB_UNORM_BLOCK, U, UNDEFINED, EXACT, NONE, X1, 0, NULL),
     F(0x42, "RGBA_DXT1", BC1_RGBA_UNORM_BLOCK, U, UNDEFINED, EXACT, NONE, ID, 0, NULL),
     F(0x43, "RGBA_DXT3", BC2_UNORM_BLOCK, U, UNDEFINED, EXACT, NONE, ID, 0, NULL),
@@ -187,6 +187,11 @@ void vkr_fmt_init(void) {
 }
 VkFormat vkr_fmt_tex(int f, VkFormatFeatureFlags need) {
     const vkr_format *e = vkr_fmt(f);
+    if (g_vk.bc_off && f >= 0x41 && f <= 0x50) {   // no BC on the device (or DM_VK_BC=cpu): decoded on the CPU into an uncompressed format (vkr_bc.c)
+        VkFormat t = vkr_bc_target(f);
+        if (!t) VKR_LOG("[RED] [vk] NVN format %#x (%s): BC6H is not decoded on the CPU and the device has no BC: not drawn", f, e ? e->name : "?");
+        return t;
+    }
     if (!e || !e->tex) {
         VKR_LOG("[RED] [vk] NVN format %#x (%s) has no Vulkan texture format", f, e ? e->name : "unknown");
         return VK_FORMAT_UNDEFINED;

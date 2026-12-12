@@ -14,6 +14,12 @@
 //      condition from landed reports and from reports still in flight
 //   8. compute: a dispatch writing a storage image and a storage buffer, then an indirect dispatch over the image's left half
 //   9. a geometry shader (native) that draws each triangle twice, the second mirrored
+//  10. the alpha test (GREATER and LESS against SetAlphaRef); 11. push constants (c[24]) changed between two draws; 12. a buffer texture (a uniform texel buffer)
+//  13. tessellation (native): a hull and a domain shader, three control points a patch, the domain's mode from its control section (the module says quads); 13b. a geometry shader's ViewportIndex picks the second of two viewports
+//  14. transform feedback: a capture, its offsets in the control buffer, the primitives-written counter, pause / resume, DrawTransformFeedback of what was captured
+//  15. DrawTexture; 16. BC1 and BC7 textures, sampled: by the device, or decoded on the CPU (the copy run sets DM_VK_BC=cpu)
+//  17. fixed-function state: logic op, polygon mode and line width, depth clamp, polygon offset, two-sided stencil; 18. samples passed counted per NVN queue; 18b. pipeline statistics and primitives generated
+//  19. samplers: a custom border color, the MIN and MAX reduction filters
 // And the host's other calls into the replay, which the Linux and Android hosts link from dm/gfx/vkr (Makefile.linux GFX=vk): the present progress hle_vi.c reads, DM_CTL "shot"
 // (offscreen, then from a swapchain image that only the shot asks to read back), the picture's shape reported to the front end (front_picture_shape), the prebuild tool's answer
 // Usage: t_vk_nvn <fixture dir (vk_fixtures.py)> <output dir> [--cache-read]
@@ -36,6 +42,7 @@ int vkr_test_surface_headless(int width, int height);
 void vkr_test_present_readback(int on);
 void vkr_test_pipe_cache(uint64_t *loaded, uint64_t *saved, uint64_t *unsaved);
 void vkr_test_swapchain(uint32_t *w, uint32_t *h, uint64_t *presents, uint64_t *made, uint64_t *dropped);
+int vkr_test_bc_decoded(void);
 // what the host calls outside the replay interface headers (vkr.h)
 void mtl_present_progress(uint64_t *queued, uint64_t *done);
 int mtl_pso_prebuild_tool(void);
@@ -67,7 +74,8 @@ static uint8_t *pool_mem; static NVNmemoryPool pool; static NVNbufferAddress poo
 static size_t tex_at = 0x400000;   // textures from here, bump-allocated
 // pool layout (offsets)
 enum { O_TRI = 0x0, O_QUAD = 0x1000, O_IDX = 0x2000, O_UBO = 0x3000, O_EVENT = 0x4000, O_SSBO = 0x6000, O_READ = 0x8000, O_CODE = 0x10000, O_TPOOL = 0x20000, O_SPOOL = 0x30000,
-       O_CMD = 0x100000, O_MDI = 0x140000, O_CNT = 0x150000, O_REP = 0x151000, O_SRC = 0x200000, O_DST = 0x201000 };
+       O_CMD = 0x100000, O_MDI = 0x140000, O_CNT = 0x150000, O_REP = 0x151000, O_SRC = 0x200000, O_DST = 0x201000, O_QUAD2 = 0x5000, O_XFB = 0x160000, O_XCTL = 0x161000,
+       O_TBUF = 0x162000 };
 static NVNbufferAddress ga(size_t off) { return pool_gpu + off; }
 static uint8_t g_ctl_mem[3][64 * 1024];
 
@@ -668,6 +676,288 @@ int main(int argc, char **argv) {
         P(nvnCommandBufferFinalize)(&c9);
         HALVES_CS("geometry shader (mirrored in x)", 0xffff00ffu, 0xffff00ffu);
     }
+
+    // ---------- 10-17: a scene of one submission into rt (and dep, cleared to depth 1 and stencil 0, unless NULL), cleared to black first; the arguments after dep record the
+    // rest; the readback in img ----------
+    #define SCENE2(what, ...) SCENE_QD(&q, what, NULL, __VA_ARGS__)
+    #define SCENE_D(what, dep, ...) SCENE_QD(&q, what, dep, __VA_ARGS__)
+    #define SCENE_QD(queue, what, dep, ...) do { NVNcommandBuffer cs_; cmd_init(&cs_, 1); P(nvnCommandBufferBeginRecording)(&cs_);                                   \
+        P(nvnCommandBufferSetTexturePool)(&cs_, &tp); P(nvnCommandBufferSetSamplerPool)(&cs_, &sp);                                                    \
+        const NVNtexture *col_[1] = {&rt}; P(nvnCommandBufferSetRenderTargets)(&cs_, 1, col_, NULL, (dep), NULL); bind_fixed_state(&cs_, 0);       \
+        static const float blk_[4] = {0, 0, 0, 1}; P(nvnCommandBufferClearColor)(&cs_, 0, blk_, NVN_CLEAR_COLOR_MASK_RGBA);                          \
+        if (dep) P(nvnCommandBufferClearDepthStencil)(&cs_, 1.f, 1, 0, 0xff);                                                                        \
+        P(nvnCommandBufferBindUniformBuffer)(&cs_, NVN_SHADER_STAGE_VERTEX, 0, ga(O_UBO), 256);                                                       \
+        NVNcommandBuffer *c = &cs_; __VA_ARGS__                                                                                                             \
+        memset(pool_mem + O_READ, 0xcd, W * H * 4); P(nvnCommandBufferCopyTextureToBuffer)(&cs_, &rt, NULL, &full, ga(O_READ), 0);                  \
+        submit_wait((queue), P(nvnCommandBufferEndRecording)(&cs_), what); P(nvnCommandBufferFinalize)(&cs_); } while (0)
+    #define QUADS(buf) do { P(nvnCommandBufferBindProgram)(c, &prog_col, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);              \
+        bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(buf), sizeof quad); } while (0)
+    #define DRAW_A() P(nvnCommandBufferDrawElements)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX))
+    #define DRAW_B() P(nvnCommandBufferDrawElements)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX + 12))
+
+    // ---------- 10. the alpha test: quad B (alpha 1) then quad A (alpha 0.25), reference 0.5 ----------
+    {
+        float q2[8][7]; memcpy(q2, quad, sizeof q2); for (int i = 0; i < 4; i++) q2[i][6] = 0.25f;
+        memcpy(pool_mem + O_QUAD2, q2, sizeof q2);
+        static const int fn[2] = {NVN_ALPHA_FUNC_GREATER, NVN_ALPHA_FUNC_LESS};
+        for (int run = 0; run < 2; run++) {
+            SCENE2(run ? "alpha test LESS" : "alpha test GREATER",
+                NVNcolorState cs; P(nvnColorStateSetDefaults)(&cs); P(nvnColorStateSetAlphaTest)(&cs, (NVNalphaFunc)fn[run]); P(nvnCommandBufferBindColorState)(c, &cs);
+                P(nvnCommandBufferSetAlphaRef)(c, 0.5f); QUADS(O_QUAD2); DRAW_B(); DRAW_A(););
+            // GREATER: A's alpha 0.25 fails, B everywhere; LESS: B's 1 fails, A on the left over the clear (alpha 0.25 stored: the copy reads 0x40)
+            if (!run) HALVES_CS("alpha test GREATER 0.5", 0xff00ffffu, 0xff00ffffu); else HALVES_CS("alpha test LESS 0.5", 0xffff0040u, 0x000000ffu);
+        }
+    }
+    // ---------- 11. push constants: the colour pushed, quad B; another pushed, quad A (one command buffer) ----------
+    {
+        typedef void (*push_fn)(NVNcommandBuffer *, uint64_t, uint64_t, uint64_t, const void *);
+        push_fn pgc = (push_fn)gpa(&dev, "nvnCommandBufferPushGraphicsConstants");
+        EXPECT("nvnCommandBufferPushGraphicsConstants is there", 1, pgc != NULL);
+        NVNprogram prog_push; program_make(&prog_push, 0, 10, "vs", "ps_push", fxdir, libdir);
+        static const float c1[4] = {0, 0.5f, 1, 1}, c2[4] = {1, 0.25f, 0, 1};
+        if (pgc) SCENE2("push constants",
+            P(nvnCommandBufferBindProgram)(c, &prog_push, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad);
+            pgc(c, 0, 16, 16, c1); DRAW_B(); pgc(c, 0, 16, 16, c2); DRAW_A(););
+        HALVES_CS("push constants (block 0, byte 16)", 0xff4000ffu, 0x0080ffffu);
+    }
+    // ---------- 12. a buffer texture of two RGBA8 elements, read with texelFetch: element 0 on the left half, 1 on the right ----------
+    {
+        NVNtextureBuilder b; NVNtexture tb; P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_BUFFER); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); P(nvnTextureBuilderSetSize1D)(&b, 2);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, O_TBUF);
+        static const uint8_t el[8] = {0, 128, 255, 255, 255, 64, 0, 255};
+        memcpy(pool_mem + O_TBUF, el, sizeof el);
+        EXPECT("buffer texture: TextureInitialize", 1, P(nvnTextureInitialize)(&tb, &b));
+        P(nvnTexturePoolRegisterTexture)(&tp, 320, &tb, NULL);
+        NVNprogram prog_tb; program_make(&prog_tb, 0, 11, "vs", "ps_tbuf", fxdir, libdir);
+        SCENE2("buffer texture",
+            P(nvnCommandBufferBindProgram)(c, &prog_tb, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad);
+            P(nvnCommandBufferBindTexture)(c, NVN_SHADER_STAGE_FRAGMENT, 0, P(nvnDeviceGetTextureHandle)(&dev, 320, 301)); DRAW_B(););
+        HALVES_CS("buffer texture", 0x0080ffffu, 0xff4000ffu);
+    }
+    // ---------- 13. tessellation: quad A's two triangles as two patches of three control points ----------
+    {
+        NVNprogram prog_ts; { const int ctl[4] = {0, 12, 13, 2}; const char *const fx[4] = {"vs", "hs_pass", "ds_tri", "ps_color"}; program_make_n(&prog_ts, 4, ctl, fx, fxdir, libdir); }
+        SCENE2("tessellation",
+            P(nvnCommandBufferBindProgram)(c, &prog_ts, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_TESS_CONTROL_BIT | NVN_SHADER_STAGE_TESS_EVALUATION_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad);
+            P(nvnCommandBufferSetPatchSize)(c, 3);
+            P(nvnCommandBufferDrawElements)(c, NVN_DRAW_PRIMITIVE_PATCHES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 6, ga(O_IDX)););
+        HALVES_CS("tessellation (triangles from the control section)", 0xffff00ffu, 0x000000ffu);
+    }
+    // ---------- 13b. two viewports, the second the right half (32 to 96 wide): a geometry shader sends quad A (the left half of NDC) to viewport 1, so it lands on the right ----------
+    {
+        NVNprogram prog_vp; { const int ctl[3] = {0, 15, 2}; const char *const fx[3] = {"vs", "gs_vp1", "ps_color"}; program_make_n(&prog_vp, 3, ctl, fx, fxdir, libdir); }
+        static const float vps[8] = {0, 0, 64, 64, 32, 0, 64, 64}, vp_full[4] = {0, 0, 64, 64};
+        SCENE2("viewport index",
+            P(nvnCommandBufferSetViewports)(c, 0, 2, vps);
+            P(nvnCommandBufferBindProgram)(c, &prog_vp, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_GEOMETRY_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad); DRAW_A();
+            P(nvnCommandBufferSetViewports)(c, 1, 1, vp_full););
+        HALVES_CS("viewport 1 (gl_ViewportIndex, multiViewport)", 0x000000ffu, 0xffff00ffu);
+    }
+    // ---------- 14. transform feedback ----------
+    {
+        NVNprogram prog_tf; program_make(&prog_tf, 14, 2, "vs_tf", "ps_color", fxdir, libdir);
+        uint64_t *rep = (uint64_t *)(pool_mem + O_REP + 0x200); memset(rep, 0xab, 64);
+        memset(pool_mem + O_XFB, 0xee, 0x400); memset(pool_mem + O_XCTL, 0xee, 32);
+        // quad A captured (6 vertices of 28 bytes), the counter reset before; then the capture drawn again with prog_col, the target cleared in between
+        SCENE2("transform feedback: capture, then DrawTransformFeedback",
+            P(nvnCommandBufferResetCounter)(c, NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            P(nvnCommandBufferBindProgram)(c, &prog_tf, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad);
+            P(nvnCommandBufferBindTransformFeedbackBuffer)(c, 0, ga(O_XFB), 0x400);
+            P(nvnCommandBufferBeginTransformFeedback)(c, ga(O_XCTL)); DRAW_A(); P(nvnCommandBufferEndTransformFeedback)(c, ga(O_XCTL));
+            P(nvnCommandBufferReportCounter)(c, NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, ga(O_REP + 0x200));
+            static const float blk2[4] = {0, 0, 0, 1}; P(nvnCommandBufferClearColor)(c, 0, blk2, NVN_CLEAR_COLOR_MASK_RGBA);
+            P(nvnCommandBufferBarrier)(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+            QUADS(O_XFB); P(nvnCommandBufferDrawTransformFeedback)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, ga(O_XCTL)););
+        uint32_t off0; memcpy(&off0, pool_mem + O_XCTL, 4);
+        EXPECT("transform feedback: buffer 0's offset in the control buffer (6 vertices x 28 bytes)", 168, off0);
+        float v0[7], v5[7]; memcpy(v0, pool_mem + O_XFB, 28); memcpy(v5, pool_mem + O_XFB + 5 * 28, 28);
+        EXPECT("transform feedback: vertex 0 captured as quad A's first (position, colour)", 1, !memcmp(v0, quad[0], 28));
+        EXPECT("transform feedback: vertex 5 captured as quad A's fourth (index 3)", 1, !memcmp(v5, quad[3], 28));
+        EXPECT("transform feedback: nothing past the capture", 0xeeeeeeee, *(uint32_t *)(pool_mem + O_XFB + 168));
+        EXPECT("TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: 2 triangles", 2, rep[0]);
+        HALVES_CS("DrawTransformFeedback of the capture", 0xffff00ffu, 0x000000ffu);
+        // pause / resume: triangle 1 captured, a draw while paused not, triangle 2 captured after the first (the offsets kept across the pause)
+        memset(pool_mem + O_XFB, 0xee, 0x400);
+        SCENE2("transform feedback: pause and resume",
+            P(nvnCommandBufferBindProgram)(c, &prog_tf, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            bind_vertex_layout(c, NVN_FORMAT_RGBA32F, 28); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD), sizeof quad);
+            P(nvnCommandBufferBindTransformFeedbackBuffer)(c, 0, ga(O_XFB), 0x400);
+            P(nvnCommandBufferBeginTransformFeedback)(c, ga(O_XCTL));
+            P(nvnCommandBufferDrawElements)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, ga(O_IDX));
+            P(nvnCommandBufferPauseTransformFeedback)(c, ga(O_XCTL)); DRAW_B();
+            P(nvnCommandBufferResumeTransformFeedback)(c, ga(O_XCTL));
+            P(nvnCommandBufferDrawElements)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, ga(O_IDX + 6));
+            P(nvnCommandBufferEndTransformFeedback)(c, ga(O_XCTL)););
+        memcpy(&off0, pool_mem + O_XCTL, 4); memcpy(v5, pool_mem + O_XFB + 5 * 28, 28); memcpy(v0, pool_mem + O_XFB + 3 * 28, 28);
+        EXPECT("pause / resume: the offset after two captured triangles", 168, off0);
+        EXPECT("pause / resume: vertex 3 is the second triangle's first (quad A's 0), not quad B's", 1, !memcmp(v0, quad[0], 28));
+        EXPECT("pause / resume: vertex 5 is quad A's 3", 1, !memcmp(v5, quad[3], 28));
+    }
+    // ---------- 15. DrawTexture: the 2x2 texture into (0, 0)-(32, 32) of rt, nearest ----------
+    {
+        SCENE2("DrawTexture",
+            NVNdrawTextureRegion d = {0, 0, 32, 32}, sr = {0, 0, 2, 2};
+            P(nvnCommandBufferDrawTexture)(c, th, &d, &sr););
+        EXPECT_RGBA("DrawTexture: (8, 8) texel (0, 0) red", 0xff0000ff, px(img, 8, 8));
+        EXPECT_RGBA("DrawTexture: (24, 8) texel (1, 0) green", 0x00ff00ff, px(img, 24, 8));
+        EXPECT_RGBA("DrawTexture: (8, 24) texel (0, 1) blue", 0x0000ffff, px(img, 8, 24));
+        EXPECT_RGBA("DrawTexture: (24, 24) texel (1, 1) white", 0xffffffff, px(img, 24, 24));
+        EXPECT_RGBA("DrawTexture: (40, 40) outside, the clear", 0x000000ff, px(img, 40, 40));
+    }
+    // ---------- 16. BC1 and BC7 textures (4x4, one block each), sampled by the textured triangle ----------
+    {
+        const char *bcm = getenv("DM_VK_BC");
+        EXPECT("BC decoded on the CPU exactly when DM_VK_BC=cpu (lavapipe has BC)", bcm && !strcmp(bcm, "cpu"), vkr_test_bc_decoded());
+        // BC1: colour 0 red (0xF800), colour 1 blue (0x001F); rows 0-1 index 0, rows 2-3 index 1
+        static const uint8_t bc1[8] = {0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x55, 0x55};
+        // BC7 mode 6 with equal endpoints: every texel (0, 127, 0, 127) 7-bit, p-bit 1 each: (1, 255, 1, 255)
+        uint8_t bc7[16] = {0}; unsigned at = 0;
+        #define PUT(v, n) do { for (unsigned i_ = 0; i_ < (n); i_++, at++) if ((v) >> i_ & 1) bc7[at >> 3] |= (uint8_t)(1u << (at & 7)); } while (0)
+        PUT(0x40, 7); PUT(0, 7); PUT(0, 7); PUT(127, 7); PUT(127, 7); PUT(0, 7); PUT(0, 7); PUT(127, 7); PUT(127, 7); PUT(1, 1); PUT(1, 1);
+        #undef PUT
+        NVNtexture tb1, tb7; tex_make(&tb1, NVN_FORMAT_RGBA_DXT1, 4, 4, 0); tex_make(&tb7, NVN_FORMAT_BPTC_UNORM, 4, 4, 0);
+        NVNcopyRegion r4 = {0, 0, 0, 4, 4, 1};
+        P(nvnTextureWriteTexels)(&tb1, NULL, &r4, bc1); P(nvnTextureWriteTexels)(&tb7, NULL, &r4, bc7);
+        P(nvnTexturePoolRegisterTexture)(&tp, 321, &tb1, NULL); P(nvnTexturePoolRegisterTexture)(&tp, 322, &tb7, NULL);
+        for (int k = 0; k < 2; k++) {
+            SCENE2(k ? "BC7 texture" : "BC1 texture",
+                P(nvnCommandBufferBindProgram)(c, &prog_tex, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+                bind_vertex_layout(c, NVN_FORMAT_RG32F, 20); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_TRI), sizeof tri);
+                P(nvnCommandBufferBindTexture)(c, NVN_SHADER_STAGE_FRAGMENT, 0, P(nvnDeviceGetTextureHandle)(&dev, k ? 322 : 321, 301));
+                P(nvnCommandBufferDrawArrays)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3););
+            if (!k) { EXPECT_RGBA("BC1: (8, 8) texel row 0, colour 0 red", 0xff0000ff, px(img, 8, 8)); EXPECT_RGBA("BC1: (8, 40) texel row 2, colour 1 blue", 0x0000ffff, px(img, 8, 40)); }
+            else { EXPECT_RGBA("BC7 mode 6: (8, 8)", 0x01ff01ff, px(img, 8, 8)); EXPECT_RGBA("BC7 mode 6: (40, 8)", 0x01ff01ff, px(img, 40, 8)); }
+        }
+    }
+    // ---------- 17. fixed-function state: logic op, polygon mode and line width, depth clamp, polygon offset, two-sided stencil ----------
+    {
+        NVNcolorState cs; NVNpolygonState ps; NVNdepthStencilState ds;
+        // logic op XOR: quad B (magenta), then quad A (yellow) XOR it: ff00ff ^ ffff00 = 00ffff, alpha ff ^ ff = 0
+        SCENE2("logic op XOR", QUADS(O_QUAD); DRAW_B();
+            P(nvnColorStateSetDefaults)(&cs); P(nvnColorStateSetLogicOp)(&cs, NVN_LOGIC_OP_XOR); P(nvnCommandBufferBindColorState)(c, &cs); DRAW_A();
+            P(nvnColorStateSetDefaults)(&cs); P(nvnCommandBufferBindColorState)(c, &cs););
+        HALVES_CS("logic op XOR", 0x00ffff00u, 0xff00ffffu);
+        // polygon mode LINE: quad B's edges only, at line width 1 and then 5 (the width applies to polygons drawn as lines)
+        int lines[2];
+        for (int k = 0; k < 2; k++) {
+            SCENE2("polygon mode LINE", QUADS(O_QUAD);
+                P(nvnPolygonStateSetDefaults)(&ps); P(nvnPolygonStateSetPolygonMode)(&ps, NVN_POLYGON_MODE_LINE); P(nvnCommandBufferBindPolygonState)(c, &ps);
+                P(nvnCommandBufferSetLineWidth)(c, k ? 5.f : 1.f); DRAW_B();
+                P(nvnPolygonStateSetDefaults)(&ps); P(nvnCommandBufferBindPolygonState)(c, &ps); P(nvnCommandBufferSetLineWidth)(c, 1.f););
+            lines[k] = 0; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) lines[k] += px(img, x, y) == 0xff00ffffu;
+            EXPECT_RGBA(k ? "polygon mode LINE, width 5: (10, 30) inside, not on an edge" : "polygon mode LINE: (10, 30) inside, not on an edge", 0x000000ff, px(img, 10, 30));
+        }
+        EXPECT("polygon mode LINE: some pixels on the edges, far fewer than the filled 4096", 1, lines[0] > 32 && lines[0] < 1024);
+        EXPECT("SetLineWidth 5: at least three times the pixels of width 1", 1, lines[1] >= 3 * lines[0]);
+        // depth clamp: quad A at z = 1.5, beyond the far plane: clipped, unless clamped
+        float qz[8][7]; memcpy(qz, quad, sizeof qz); for (int i = 0; i < 4; i++) qz[i][2] = 1.5f;
+        memcpy(pool_mem + O_QUAD2, qz, sizeof qz);
+        for (int k = 0; k < 2; k++) {
+            SCENE2(k ? "depth clamp on" : "depth clamp off", QUADS(O_QUAD2); P(nvnCommandBufferSetDepthClamp)(c, (NVNboolean)k); DRAW_A(); P(nvnCommandBufferSetDepthClamp)(c, 0););
+            if (k) HALVES_CS("depth clamp on: quad A beyond the far plane drawn", 0xffff00ffu, 0x000000ffu);
+            else HALVES_CS("depth clamp off: quad A beyond the far plane clipped", 0x000000ffu, 0x000000ffu);
+        }
+        // polygon offset (D24S8, depth test LESS): quad B at 0.75, then quad A (0.25) pushed back by 1e7 units of 2^-24 (+0.6): behind, so the left half stays magenta
+        for (int k = 0; k < 2; k++) {
+            SCENE_D(k ? "polygon offset" : "no polygon offset", &zt[0], bind_fixed_state(c, 1); QUADS(O_QUAD); DRAW_B();
+                P(nvnPolygonStateSetDefaults)(&ps); P(nvnPolygonStateSetPolygonOffsetEnables)(&ps, k ? NVN_POLYGON_OFFSET_ENABLE_FILL : NVN_POLYGON_OFFSET_ENABLE_NONE);
+                P(nvnCommandBufferBindPolygonState)(c, &ps); P(nvnCommandBufferSetPolygonOffsetClamp)(c, 0.f, 1e7f, 0.f); DRAW_A();
+                P(nvnPolygonStateSetDefaults)(&ps); P(nvnCommandBufferBindPolygonState)(c, &ps); P(nvnCommandBufferSetPolygonOffsetClamp)(c, 0.f, 0.f, 0.f););
+            if (k) HALVES_CS("polygon offset +1e7 units: quad A behind quad B", 0xff00ffffu, 0xff00ffffu);
+            else HALVES_CS("no polygon offset: quad A in front of quad B", 0xffff00ffu, 0xff00ffffu);
+        }
+        // two-sided stencil: quad A (counter-clockwise: front-facing under NVN's default) writes stencil 1 where its face's function passes, then quad B draws where stencil = 1;
+        // with front ALWAYS / back NEVER the left half is magenta, with front NEVER / back ALWAYS nothing is
+        for (int k = 0; k < 2; k++) {
+            SCENE_D(k ? "stencil, back face passes" : "stencil, front face passes", &zt[0], QUADS(O_QUAD);
+                P(nvnDepthStencilStateSetDefaults)(&ds); P(nvnDepthStencilStateSetStencilTestEnable)(&ds, 1);
+                P(nvnDepthStencilStateSetStencilFunc)(&ds, NVN_FACE_FRONT, k ? NVN_STENCIL_FUNC_NEVER : NVN_STENCIL_FUNC_ALWAYS);
+                P(nvnDepthStencilStateSetStencilFunc)(&ds, NVN_FACE_BACK, k ? NVN_STENCIL_FUNC_ALWAYS : NVN_STENCIL_FUNC_NEVER);
+                P(nvnDepthStencilStateSetStencilOp)(&ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE);
+                P(nvnCommandBufferBindDepthStencilState)(c, &ds);
+                P(nvnCommandBufferSetStencilRef)(c, NVN_FACE_FRONT_AND_BACK, 1); P(nvnCommandBufferSetStencilValueMask)(c, NVN_FACE_FRONT_AND_BACK, 0xff);
+                P(nvnCommandBufferSetStencilMask)(c, NVN_FACE_FRONT_AND_BACK, 0xff); DRAW_A();
+                P(nvnDepthStencilStateSetStencilFunc)(&ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_FUNC_EQUAL);
+                P(nvnDepthStencilStateSetStencilOp)(&ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP);
+                P(nvnCommandBufferBindDepthStencilState)(c, &ds); static const float blk3[4] = {0, 0, 0, 1};
+                P(nvnCommandBufferClearColor)(c, 0, blk3, NVN_CLEAR_COLOR_MASK_RGBA); DRAW_B(););
+            if (k) HALVES_CS("two-sided stencil, back ALWAYS: quad A (front-facing) writes nothing", 0x000000ffu, 0x000000ffu);
+            else HALVES_CS("two-sided stencil, front ALWAYS: quad B where quad A wrote 1", 0xff00ffffu, 0x000000ffu);
+        }
+    }
+    // ---------- 18. samples passed per NVN queue: a second queue's draws, reset and report leave the first queue's count alone ----------
+    {
+        NVNqueueBuilder qb2; NVNqueue q2; static uint8_t qmem2[1 << 19];
+        P(nvnQueueBuilderSetDevice)(&qb2, &dev); P(nvnQueueBuilderSetDefaults)(&qb2);
+        P(nvnQueueBuilderSetQueueMemory)(&qb2, qmem2, P(nvnQueueBuilderGetQueueMemorySize)(&qb2));
+        EXPECT("a second queue: QueueInitialize", 1, P(nvnQueueInitialize)(&q2, &qb2));
+        uint64_t *rep2 = (uint64_t *)(pool_mem + O_REP + 0x300); memset(rep2, 0xab, 48);
+        SCENE2("samples passed, queue 1", QUADS(O_QUAD); P(nvnCommandBufferResetCounter)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED); DRAW_A();
+            P(nvnCommandBufferReportCounter)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 0x300)););
+        SCENE_QD(&q2, "samples passed, queue 2", NULL, QUADS(O_QUAD); P(nvnCommandBufferResetCounter)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED); DRAW_B();
+            P(nvnCommandBufferReportCounter)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 0x310)););
+        SCENE2("samples passed, queue 1 again", QUADS(O_QUAD); DRAW_A(); P(nvnCommandBufferReportCounter)(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, ga(O_REP + 0x320)););
+        EXPECT("samples passed, queue 1: quad A", 2048, rep2[0]);
+        EXPECT("samples passed, queue 2: quad B alone (its own count, from its own reset)", 4096, rep2[2]);
+        EXPECT("samples passed, queue 1 again: quad A twice (queue 2's reset and draw not in it)", 4096, rep2[4]);
+        P(nvnQueueFinish)(&q2); P(nvnQueueFinalize)(&q2);
+    }
+    // ---------- 18b. pipeline statistics and primitives generated: quad A (6 indices, 2 triangles, 2048 pixels) after a reset of each ----------
+    {
+        static const int types[6] = {NVN_COUNTER_TYPE_INPUT_VERTICES, NVN_COUNTER_TYPE_INPUT_PRIMITIVES, NVN_COUNTER_TYPE_VERTEX_SHADER_INVOCATIONS,
+                                     NVN_COUNTER_TYPE_FRAGMENT_SHADER_INVOCATIONS, NVN_COUNTER_TYPE_CLIPPER_INPUT_PRIMITIVES, NVN_COUNTER_TYPE_PRIMITIVES_GENERATED};
+        uint64_t *rs = (uint64_t *)(pool_mem + O_REP + 0x400); memset(rs, 0xab, 6 * 16);
+        SCENE2("pipeline statistics", QUADS(O_QUAD);
+            for (int i = 0; i < 6; i++) P(nvnCommandBufferResetCounter)(c, (NVNcounterType)types[i]);
+            DRAW_A(); for (int i = 0; i < 6; i++) P(nvnCommandBufferReportCounter)(c, (NVNcounterType)types[i], ga(O_REP + 0x400 + 16 * (uint64_t)i)););
+        EXPECT("INPUT_VERTICES: 6", 6, rs[0]);
+        EXPECT("INPUT_PRIMITIVES: 2", 2, rs[2]);
+        EXPECT("VERTEX_SHADER_INVOCATIONS: 4 to 6 (vertex reuse is the device's)", 1, rs[4] >= 4 && rs[4] <= 6);
+        EXPECT("FRAGMENT_SHADER_INVOCATIONS: at least quad A's 2048 pixels", 1, rs[6] >= 2048 && rs[6] < 4096);
+        EXPECT("CLIPPER_INPUT_PRIMITIVES: 2", 2, rs[8]);
+        EXPECT("PRIMITIVES_GENERATED: 2 (no capture active)", 2, rs[10]);
+    }
+    // ---------- 19. samplers: a custom border color (VK_EXT_custom_border_color) and the MIN / MAX reduction filters (samplerFilterMinmax) ----------
+    {
+        // a triangle over the whole target whose texture coordinates run 0 to 2: the texture in the quadrant where both are below 1 (pixels x, y < 32), the border elsewhere
+        static const float big[3][5] = {{-1, -1, 0, 0, 0}, {3, -1, 0, 4, 0}, {-1, 3, 0, 0, 4}};
+        memcpy(pool_mem + O_QUAD2, big, sizeof big);
+        static const float border[4] = {0, 0.25f, 1, 1};
+        static const int reds[3] = {NVN_SAMPLER_REDUCTION_AVERAGE, NVN_SAMPLER_REDUCTION_MIN, NVN_SAMPLER_REDUCTION_MAX};
+        NVNsampler sm[3];
+        for (int k = 0; k < 3; k++) {
+            NVNsamplerBuilder b; P(nvnSamplerBuilderSetDevice)(&b, &dev); P(nvnSamplerBuilderSetDefaults)(&b);
+            P(nvnSamplerBuilderSetMinMagFilter)(&b, k ? NVN_MIN_FILTER_LINEAR : NVN_MIN_FILTER_NEAREST, k ? NVN_MAG_FILTER_LINEAR : NVN_MAG_FILTER_NEAREST);
+            P(nvnSamplerBuilderSetWrapMode)(&b, NVN_WRAP_MODE_CLAMP_TO_BORDER, NVN_WRAP_MODE_CLAMP_TO_BORDER, NVN_WRAP_MODE_CLAMP_TO_BORDER);
+            P(nvnSamplerBuilderSetBorderColor)(&b, border); P(nvnSamplerBuilderSetReductionFilter)(&b, (NVNsamplerReduction)reds[k]);
+            P(nvnSamplerInitialize)(&sm[k], &b); P(nvnSamplerPoolRegisterSampler)(&sp, 303 + k, &sm[k]);
+        }
+        for (int k = 0; k < 3; k++) {
+            SCENE2(k == 0 ? "custom border color" : k == 1 ? "reduction MIN" : "reduction MAX",
+                P(nvnCommandBufferBindProgram)(c, &prog_tex, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+                bind_vertex_layout(c, NVN_FORMAT_RG32F, 20); P(nvnCommandBufferBindVertexBuffer)(c, 0, ga(O_QUAD2), sizeof big);
+                P(nvnCommandBufferBindTexture)(c, NVN_SHADER_STAGE_FRAGMENT, 0, P(nvnDeviceGetTextureHandle)(&dev, 300, 303 + k));
+                P(nvnCommandBufferDrawArrays)(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3););
+            if (k == 0) {
+                int nb = 0; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) nb += px(img, x, y) == 0x0040ffffu;
+                EXPECT("custom border color (0, 0.25, 1, 1): three quadrants of 0040ffff", 3 * 32 * 32, nb);
+                EXPECT_RGBA("custom border color: (8, 8) texel (0, 0) red", 0xff0000ff, px(img, 8, 8));
+            } else EXPECT_RGBA(k == 1 ? "reduction MIN: the texture's middle, linear, the least of red, green, blue and white" : "reduction MAX: the texture's middle, linear, the greatest of the four",
+                               k == 1 ? 0x000000ffu : 0xffffffffu, px(img, 16, 16));
+        }
+    }
+    #undef SCENE2
+    #undef SCENE_D
+    #undef SCENE_QD
+    #undef QUADS
+    #undef DRAW_A
+    #undef DRAW_B
 
     // ---------- 5. the pipeline cache on disk (DM_PSO_ARCHIVE, set by Makefile.linux; the second run reads the first run's file: --cache-read) ----------
     {

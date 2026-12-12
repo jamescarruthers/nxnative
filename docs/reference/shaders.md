@@ -4475,13 +4475,13 @@ Every step after the translator emits SPIR-V is one of three kinds. **K**: NVN o
 | K | NVN's GL depth mode: `dmsh_entry.py` `vs_depth` (`main0` and `main0_z`) | `depth_spec`: one specialization constant (below) |
 | K | window origin and Y direction | none in the module: as on Metal ([Lower-left window origin](rendering.md#lower-left-window-origin)), the replay flips the viewport (negative height), the winding and the presented image; the translator answers upper-left with no Y negation for both outputs |
 | K | base instance: `dmsh_entry.py` `vs_base_instance` | replay: `gl_InstanceIndex` already includes `firstInstance`; the replay writes c0 + `DMSH_C0_BASE_INSTANCE` as the Mac host does (*todo* in the replay for indirect draws) |
-| K | alpha test: `dmsh_alpha.py` | *todo*: Vulkan has none; a specialization constant per compare function, as `dmsh_alpha.py` makes variants |
+| K | alpha test: `dmsh_alpha.py` | `alpha_test`: Vulkan has none; the compare function is a specialization constant and the reference a push constant ([Alpha test](#alpha-test-and-transform-feedback)) |
 | K | logic operations: `dmsh_logic.py` | replay: native `logicOp` where the device has the feature; otherwise *todo* (variants as `dmsh_logic.py`) |
 | K | zero blend weight with a NaN colour ([A NaN colour under a zero blend weight](#a-nan-colour-under-a-zero-blend-weight)): `dmsh_rewrite.py` `blend_zero` | *todo*: depends on the device's blender; to be measured on Android GPUs |
 | K | typed colour outputs: `dmsh_entry.py` `fs_uint` (`main0_u`) | *todo*: Vulkan also leaves a float output to an integer attachment undefined; a variant with the output types of the attachments |
 | K | border colours: `dmsh_rewrite.py` `border_emu` | replay: `VK_EXT_custom_border_color` |
 | K | layer and viewport index from a vertex shader: `dmsh_entry.py` `vs_layer`, `vs_viewport_mask` | native (`shaderOutputLayer` / `shaderOutputViewportIndex`, Vulkan 1.2, or `VK_EXT_shader_viewport_index_layer`); the reflection lists the capability |
-| K | transform feedback: `dmsh_build.py` `tf_layout`, `vs_tf` | the layout is in the reflection (`tf`); native with `VK_EXT_transform_feedback`, otherwise *todo* emulation |
+| K | transform feedback: `dmsh_build.py` `tf_layout`, `vs_tf` | `xfb`: the job's layout as `Xfb` decorations, native with `VK_EXT_transform_feedback` ([Transform feedback](#alpha-test-and-transform-feedback)); the layout is also in the reflection (`tf`). A device without the extension captures nothing (a red line); no emulation |
 | K | tessellation modes: `dmsh_tess.py` | the translator's execution modes, and `tess_mode` in the reflection |
 | K | geometry shaders | native; the translator's `GeometryShaderPassthrough` answer (`Program.cs`) assumes `NV_geometry_shader_passthrough`, which Android lacks (*open*, a translator change) |
 | K | 64-bit image atomics: `dmsh_atomic.py` `wide_atomics` | native with `shaderImageInt64Atomics`; otherwise *todo* |
@@ -4506,6 +4506,11 @@ A vertex, domain or geometry module (the last stage before the rasterizer) decla
 - Device without it: set the constant from the depth mode (`nvnDeviceSetDepthMode`, which a game can change at run time; [04-graphics.md](../agents/04-graphics.md)). A mode change selects a second pipeline, as `main0` / `main0_z` do on Metal.
 
 Only the stage that feeds the rasterizer may take true. The window origin is not in the module (see the table).
+
+### Alpha test and transform feedback
+
+- **Alpha test** (`alpha_test`, pixel shaders whose colour 0 is a float vec4). At every return of the entry point, colour 0's alpha is compared with the reference, and the fragment is killed when the test fails. The compare function is the uint specialization constant `DMSH_VK_SPEC_ALPHA_FUNC` (ID 1, `dm_alpha_func`, an `NVN_ALPHA_FUNC_*` value; default 8, always, which a pipeline without the test folds away). The reference is a float push constant at `DMSH_VK_PUSH_ALPHA_REF` (`DMSH_VK_PUSH_SIZE` bytes, pixel stage). The reflection lists both (`spec_constants`, `push_constants`). The replay keys the pipeline by the function (`ColorState` `SetAlphaTest`) and pushes `SetAlphaRef`'s value before each draw.
+- **Transform feedback** (`xfb`, the last stage before the rasterizer, when the translator job has a `tf` layout). The module gets the `Xfb` execution mode, and each output captured whole gets `XfbBuffer`, `XfbStride` and `Offset`. A part of an output, or an output the shader does not write (0, and 1.0 for w, as `vs_tf` stores), is captured through a new output at a free location, written at every return (or before every emitted vertex). `rewrites.xfb` lists each capture as `[buffer, location, offset, components, 'whole' | 'copy']`. The replay keeps the game's control buffer words 0 to 3 as Vulkan's counter buffers (bytes written to each buffer), so Pause / Resume and `DrawTransformFeedback` (`vkCmdDrawIndirectByteCountEXT`) need nothing else.
 
 ### Bindings
 

@@ -149,6 +149,12 @@ LINUX_SRC += linux/gfx_null_linux.c
 else
 $(error GFX must be vk or null)
 endif
+# Guest Vulkan (dm/gfx/vkp, VKPASS.md there): the pass-through layer that answers the Vulkan entry points a game imports (the swhle table, as dm/gfx/vk/hle_vk.m does on
+# Apple platforms) on the replay's device, linked whenever the replay is (GFX=vk) and for every profile, as the Mac Makefile links hle_vk.m for every profile. With GFX=null a
+# Vulkan game's imports have no host implementation.
+ifeq ($(GFX),vk)
+GFX_C += $(sort $(wildcard ../gfx/vkp/*.c))
+endif
 GFX_S = ../gfx/nvn/nvn_entry.S ../gfx/nvn/nvn_thunks.S
 HOST_S = entry.S $(GFX_S)
 

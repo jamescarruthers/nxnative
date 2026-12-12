@@ -14,7 +14,8 @@ Its own directory, not `dm/gfx/nvn`: the Mac and iOS builds compile every `dm/gf
 | [`vkr_device.c`](vkr_device.c) | instance, device, queue (headless); the required-features table `vkr_features` |
 | [`vkr_pool.c`](vkr_pool.c) | memory pools behind one interface (`vkr_backing`) with two backings, `DM_VK_POOL`; the `mtl_addr` family |
 | [`vkr_format.c`](vkr_format.c) | the format table: every NVN format, its Vulkan texture and vertex formats, or `[RED]` with the reason |
-| [`vkr_tex.c`](vkr_tex.c) | textures (made at first use, uploaded from guest storage through `dm/gfx/tex`'s deswizzle), views, samplers, the texture and sampler pool registrations |
+| [`vkr_bc.c`](vkr_bc.c) | BC1-BC5 and BC7 decoded on the CPU at upload, for a device without BC (`DM_VK_BC=cpu` forces it) |
+| [`vkr_tex.c`](vkr_tex.c) | textures (made at first use, uploaded from guest storage through `dm/gfx/tex`'s deswizzle), views, texel buffer views of buffer textures, samplers, the texture and sampler pool registrations |
 | [`vkr_shader.c`](vkr_shader.c), [`vkr_json.c`](vkr_json.c) | the shader library of the translation chain's [Vulkan output](../../../docs/reference/shaders.md#vulkan-output-of-the-translation-chain) by shader key, its reflection, programs and their pipeline layouts |
 | [`vkr_pipe.c`](vkr_pipe.c) | graphics pipelines by key (dynamic rendering formats, vertex input, blend, topology class; the rest is dynamic state), compute pipelines, the pipeline cache on disk |
 | [`vkr_exec.c`](vkr_exec.c) | the record walk (`mtl_exec`), per-queue state, render passes, clears, draws, multi-draws, dispatches, transfers, occlusion queries, the render condition; the opcode table `vkr_op_status` |
@@ -37,21 +38,26 @@ dm/gfx/tests/linux/arm64_vk_sysroot.sh <folder>
 make -C dm/gfx/tests -f Makefile.linux GAME=<base game title ID> ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" VK_SYSROOT=<folder> check-qemu
 ```
 
-builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool backing. The test ([`t_vk_nvn.c`](../tests/linux/t_vk_nvn.c)) calls the real NVN API of the record layer as a game would, with shaders from GLSL fixtures passed through the chain's own Vulkan output step ([`vk_fixtures.py`](../tests/linux/vk_fixtures.py)): a textured triangle into a window texture, read back and presented; indexed draws with a depth test on D24S8 and D32F whose near quad only survives NVN's depth mode, by depth clip control and by the specialization constant; the completion order (with the GPU held at a gate, the sync, the event and a copy's destination all stay unwritten until it opens); presentation through a swapchain on a headless surface (`VK_EXT_headless_surface` stands for the phone's window: letterbox, layer shape, crop, flip, a resize, the surface lost); a separate texture with a separate sampler and a storage buffer a pixel shader writes; indirect-count multi-draws, occlusion counters across reports and resets and the render condition from landed and in-flight reports; a compute dispatch writing a storage image and buffer, and an indirect one; a geometry shader; the pipeline cache written, then read by the second run (`--cache-read`); and the host's other calls above (the present progress, DM_CTL `shot` offscreen and from a swapchain image only the shot reads back, the picture's shape reported to the front end, the prebuild tool's answer). `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (Debian's `vulkan-validationlayers`) runs it under the validation layer. The build's x86_64 pieces: [`hle_x86.py`](../tests/linux/hle_x86.py) (hle.h's arm64 stubs as an overlay), [`nvn_thunks_x86.py`](../tests/linux/nvn_thunks_x86.py) (the slot trampolines of `nvn_thunks.S`), [`x86_compat.h`](../tests/linux/x86_compat.h), and the host shims in [`t_vk_host.c`](../tests/linux/t_vk_host.c). The host's own Linux compat layer (`dm/host/linux`) is compiled from its sources unchanged.
+builds `build/linux-<arch>/t_vk_nvn` (git-ignored) and runs it under each pool backing. The test ([`t_vk_nvn.c`](../tests/linux/t_vk_nvn.c)) calls the real NVN API of the record layer as a game would, with shaders from GLSL fixtures passed through the chain's own Vulkan output step ([`vk_fixtures.py`](../tests/linux/vk_fixtures.py)): a textured triangle into a window texture, read back and presented; indexed draws with a depth test on D24S8 and D32F whose near quad only survives NVN's depth mode, by depth clip control and by the specialization constant; the completion order (with the GPU held at a gate, the sync, the event and a copy's destination all stay unwritten until it opens); presentation through a swapchain on a headless surface (`VK_EXT_headless_surface` stands for the phone's window: letterbox, layer shape, crop, flip, a resize, the surface lost); a separate texture with a separate sampler and a storage buffer a pixel shader writes; indirect-count multi-draws, occlusion counters across reports and resets and the render condition from landed and in-flight reports; a compute dispatch writing a storage image and buffer, and an indirect one; a geometry shader; the alpha test; push constants; a buffer texture; tessellation; a geometry shader's viewport index; transform feedback (capture, its offsets, the primitives-written counter, pause and resume, `DrawTransformFeedback`); `DrawTexture`; BC1 and BC7 textures (sampled by the device in the import run, decoded on the CPU in the copy run, `DM_VK_BC=cpu`); logic op, polygon mode and line width, depth clamp, polygon offset and two-sided stencil; samples passed per NVN queue; pipeline statistics and primitives generated; a custom border color and the MIN / MAX reduction filters; the pipeline cache written, then read by the second run (`--cache-read`); and the host's other calls above (the present progress, DM_CTL `shot` offscreen and from a swapchain image only the shot reads back, the picture's shape reported to the front end, the prebuild tool's answer). `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (Debian's `vulkan-validationlayers`) runs it under the validation layer. The build's x86_64 pieces: [`hle_x86.py`](../tests/linux/hle_x86.py) (hle.h's arm64 stubs as an overlay), [`nvn_thunks_x86.py`](../tests/linux/nvn_thunks_x86.py) (the slot trampolines of `nvn_thunks.S`), [`x86_compat.h`](../tests/linux/x86_compat.h), and the host shims in [`t_vk_host.c`](../tests/linux/t_vk_host.c). The host's own Linux compat layer (`dm/host/linux`) is compiled from its sources unchanged.
 
 ## Design
 
 - **Completion.** One timeline semaphore counts submissions; a completion thread waits for each, then does its effects a guest can see (pool ranges copied back, event values, counters, the present's picture) and only then publishes the fence (`mtl_completed_fence`). A sync is ready only after all of that.
 - **Memory pools.** GPU address = CPU address, as on Metal: every pool gets one `VkBuffer` over its range. `DM_VK_POOL=import` uses `VK_EXT_external_memory_host` (the guest's pages, zero-copy); `copy` gives the pool device memory, filled from guest memory when a submission is committed (after every earlier one completed) and the ranges the submission's commands wrote copied back at completion; `auto` (default) imports when the device can. The copy backing is the fallback, and slow for large pools (each commit copies whole pools): a third backing (AHardwareBuffer) may be what a phone needs.
-- **Render passes.** Dynamic rendering, begun at the first draw or clear after the targets change, ended by any transfer, barrier or submission end; a whole-target clear becomes the pass's load operation. Barriers are conservative (all commands, all memory) at each pass end and transfer.
-- **State.** Viewport, scissor, cull mode, front face, topology, depth and stencil tests and ops, depth bias, blend constants, primitive restart, rasterizer discard and line width are Vulkan 1.3 dynamic state; a pipeline is keyed by program, attachment formats, vertex input, blend and write masks, polygon mode, depth clamp, logic op and the topology class.
-- **Shaders.** Sets as the chain emits them (vertex 0, pixel 1, ...), not repacked: a program whose sets pass `maxBoundDescriptorSets` is refused with a red line (the reflection's `patch` offsets would allow repacking). NVN's GL depth mode (near = -w): `negativeOneToOne` where the device has `VK_EXT_depth_clip_control`, else the shaders' `DMSH_VK_SPEC_DEPTH_GL` specialization constant (the test runs both). Uniform buffers bind as the reflection names them; `c[1]` from the reflection; the driver bank (`drvcb`) reads zeros (red).
+- **Render passes.** Dynamic rendering, begun at the first draw or clear after the targets change, ended by any transfer, barrier or submission end; a whole-target clear becomes the pass's load operation. Barriers are conservative (all commands, all memory) at each pass end and transfer; after a dispatch, the barrier before the next command waits only for the compute stage's shader writes.
+- **State.** Viewports and scissors (with their counts: viewports past the first with `multiViewport`, each with the one depth range and, past the first, the whole target as scissor, as the record keeps only the first of each), cull mode, front face, topology, depth and stencil tests and ops (both faces), depth bias, depth bounds, blend constants, primitive restart, rasterizer discard and line width are Vulkan 1.3 dynamic state; a pipeline is keyed by program, attachment formats, vertex input, blend and write masks, polygon mode, depth clamp, logic op, the alpha test's function, a patch's control points and the topology class. Viewport swizzles: `NEGATIVE_Y` alone mirrors the viewport, as on Metal; any other needs `VK_NV_viewport_swizzle`, which only NVIDIA's drivers have (not Adreno), and is drawn unswizzled with a red line. Point size, sample mask and conservative raster are not in the record (`hle_nvn.c` only logs them).
+- **Shaders.** Sets as the chain emits them (vertex 0, pixel 1, ...), not repacked: a program whose sets pass `maxBoundDescriptorSets` is refused with a red line (the reflection's `patch` offsets would allow repacking). NVN's GL depth mode (near = -w): `negativeOneToOne` where the device has `VK_EXT_depth_clip_control`, else the shaders' `DMSH_VK_SPEC_DEPTH_GL` specialization constant (the test runs both). Uniform buffers bind as the reflection names them; `c[1]` from the reflection; push constants (`c[24]`, `DMSH_PUSH_BANK`) from the queue's pushed bytes, and storage buffers whose address was pushed (`sbuf_push`); the other driver banks (`drvcb`) read zeros (red). The alpha test: the pixel shader's `DMSH_VK_SPEC_ALPHA_FUNC` constant from the pipeline key, its reference pushed (`DMSH_VK_PUSH_ALPHA_REF`). Buffer textures are uniform (or storage) texel buffer views over the texture's storage; one not aligned to `minTexelBufferOffsetAlignment` is not bound (red), since the element offset bank (`tbias`) reads 0.
 - **Origin.** A lower-left target keeps a positive viewport height and mirrored winding, and the present flips rows; an upper-left one gets a negative-height viewport.
 - **Multi-draws.** `MultiDraw*IndirectCount` is `vkCmdDraw*IndirectCount` (`drawIndirectCount`). The record layer writes a small call (up to 1024 draws) as one draw record per possible draw; the walk joins the run back into one call (same count address, primitive and buffers, a constant stride). A larger call is one `OP_MULTI_DRAW` record.
-- **Occlusion counters.** Each run of draws inside a pass, while samples-passed counting is on (from the first reset, or the first report for a game that never resets), is one Vulkan occlusion query (`PRECISE` when the device has `occlusionQueryPrecise`), ended at the pass end, a reset or a report. The completion thread adds the segments' results to the queue's count in record order, zeroes it at a reset and writes `{count, timestamp}` at a report, as nvn_mtl.m's visibility buffers do. Each submission keeps a pool of 4096 queries, reset on the host (`hostQueryReset`) when it completes. Other statistics counters report 0 (red).
+- **Counters.** Each run of draws inside a pass, while samples-passed counting is on (from the first reset, or the first report for a game that never resets), is one Vulkan occlusion query (`PRECISE` when the device has `occlusionQueryPrecise`), ended at the pass end, a reset or a report. The completion thread adds the segments' results to the NVN queue's own count in record order, zeroes it at a reset and writes `{count, timestamp}` at a report, as nvn_mtl.m's visibility buffers do. `TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` is counted the same way with a transform feedback stream query, and the pipeline statistics (`INPUT_VERTICES` to `CLIPPER_OUTPUT_PRIMITIVES`) and `PRIMITIVES_GENERATED` (the clipper's invocations) with one pipeline statistics query (`pipelineStatisticsQuery`; `TESS_CONTROL_SHADER_INVOCATIONS` counts patches). `TESS_EVALUATION_SHADER_PRIMITIVES` and `ZCULL_STATS` have no Vulkan query and report 0 (red). Each submission keeps a pool of 4096 queries of each kind, reset on the host (`hostQueryReset`) when it completes. A finalized queue's counters are freed after the submissions in flight.
 - **Render condition.** `SetRenderEnable(Conditional)` is evaluated on the CPU at replay, as on Metal (`VK_EXT_conditional_rendering` tests one 32-bit word against zero; NVN compares two 64-bit counters): from memory once the reports that write the operands have completed; a report in flight is known by what it will write (a timestamp report's counter is 0, `ReportValue` its value), a samples-passed result is unknown and the draw is made. A false block drops draws and clears.
-- **Compute.** The program bound with stage bit `0x20` is the queue's compute program, kept beside the graphics one. A dispatch runs outside any render pass with the stage's storage buffers, textures and storage images (an image bind's own view: one level, identity mapping, an sRGB format as its UNORM twin; the image in `GENERAL`); later commands see its writes through the conservative barrier.
-- **Geometry shaders** are native (`geometryShader`); the GL depth constant goes to the last stage before the rasterizer. Tessellation and transform feedback are not replayed yet (red).
+- **Compute.** The program bound with stage bit `0x20` is the queue's compute program, kept beside the graphics one. A dispatch runs outside any render pass with the stage's storage buffers, textures and storage images (an image bind's own view: one level, identity mapping, an sRGB format as its UNORM twin; the image in `GENERAL`); later commands see its writes through a barrier from the compute stage's shader writes to every later command.
+- **Geometry shaders** are native (`geometryShader`); the GL depth constant goes to the last stage before the rasterizer.
+- **Tessellation** is native (`tessellationShader`): `PATCHES` draws with the program's hull and domain modules, `SetPatchSize` as the pipeline's control points. The domain's tessellation modes (primitive, spacing, winding, point mode) come from the reflection's `tess_mode` of the domain shader, else the hull's (the control section), written into the domain module's execution modes; the domain origin is lower-left (GL). A domain shader without a hull shader is not drawn (red): `hle_nvn.c` does not record `SetInnerTessellationLevels` / `SetOuterTessellationLevels`, and Metal skips these draws too.
+- **Transform feedback** is native (`VK_EXT_transform_feedback`, from the chain's `xfb` decorations). The game's control buffer words 0 to 3 are Vulkan's counter buffers: a capture begins from 0 (`BeginTransformFeedback`) or from the words (`Resume`, and a capture continued after a pass break), and ends writing them (`End`, `Pause`). A capture is active over the draws of one pipeline in one pass, so a pipeline change inside it ends the pass (a cost, on a tiler). `DrawTransformFeedback` is `vkCmdDrawIndirectByteCountEXT` over buffer 0's word with its stride. Without the extension nothing is captured (red).
+- **`DrawTexture`** is a blit per target (the sampler's filter), with red lines for what a blit cannot do: scissor, channel mask, blending, depth.
+- **BC textures** on a device without `textureCompressionBC` (most Android GPUs): BC1 to BC5 and BC7 are decoded on the CPU at upload into RGBA8 / R8 / RG8 (`vkr_bc.c`, checked against Pillow's decoder); BC6H is not drawn (red). ASTC is used as stored where the device has it (red otherwise); NVN has no ETC2 formats.
+- **Samplers.** Reduction modes MIN / MAX with `samplerFilterMinmax`; a border color other than Vulkan's three with `VK_EXT_custom_border_color` (`customBorderColorWithoutFormat`, up to the device's count), else the nearest of the three (red).
 - **Pipeline cache.** One `VkPipelineCache` for every pipeline, read at the first pipeline and written by `mtl_arch_save` (the host calls it at its checkpoints and at exit) when pipelines were added since the last write: `vk-<vendorID>-<deviceID>.cache`, written to a `.tmp` file and renamed. Its folder is the one Metal keeps its pipeline archive in: `DM_PSO_ARCHIVE` (`off` = no file), else `pso_archive` beside the folder of `DM_PSO_USER` or `DM_SAVE`. A file whose header names another vendor, device or `pipelineCacheUUID` (a driver update) is ignored, and so is one the driver refuses.
 
 ## Presentation (the front end's calls)
@@ -70,10 +76,10 @@ All three can be called from any thread (the front end's UI thread); they take t
 
 1. A first phone run of `t_vk_nvn` (arm64 build: `Makefile.linux` `all-bin` with the NDK) with the probe output compared (`vkr_coverage.py --probe`), then the front end's surface on a real `ANativeWindow`: rotation (pre-transform), pacing from `mtl_fps_target`, present timing.
 2. The pool backing decided on the phone (import, copy, or a new AHardwareBuffer backing), with the import's interaction with the host's write-protected pool pages (`nvn_dirty.c`) checked there.
-3. The shader library as games ship it: the stamp check and the packed `.img` read; the driver bank (`drvcb`) and support-buffer contents as nvn_mtl.m fills them; buffer images (texel buffers), texture and image pools as descriptor arrays.
-4. The alpha test (a specialization constant per compare function), tessellation (`OP_PATCH_SIZE`, the domain shader's mode from the reflection's `tess_mode`), transform feedback (`VK_EXT_transform_feedback`, the reflection's `tf` layout), `DrawTexture`, push constants, viewport swizzles; statistics counters other than samples passed.
-5. Texture coverage: BC decode on upload for Adreno (no BC), ASTC as stored, packed depth-stencil uploads and readbacks, multisample resolve paths, layered and multi-viewport rendering.
-6. Barriers narrowed from the conservative ones (a dispatch and each pass end are full barriers now).
+3. The shader library as games ship it: the stamp check and the packed `.img` read; the driver banks (`drvcb` other than push constants) and support-buffer contents as nvn_mtl.m fills them; the buffer textures' element offsets (`tbias`) for one not aligned to the device's texel buffer alignment; texture and image pools as descriptor arrays.
+4. On the phone: whether its driver exposes `VK_EXT_transform_feedback` (Adreno's may not: then captures are not made, red), `depthBounds` and `pipelineStatisticsQuery`; the BC decode's cost at upload; the pass breaks a capture makes.
+5. Texture coverage: texture views with another format (`MUTABLE_FORMAT` images, at the cost of the phone's framebuffer compression), packed depth-stencil uploads and readbacks, multisample resolve paths, layered rendering (rendering into a view of several layers or a 3D texture's slices), BC6H.
+6. Barriers narrowed further: each pass end and transfer is still a full barrier.
 
 ## Coverage
 
@@ -81,9 +87,9 @@ All three can be called from any thread (the front end's UI thread); they take t
 
 ### Summary
 
-- Record opcodes (66): 2 handled by the queue, 30 implemented, 12 not yet, 22 partial
+- Record opcodes (66): 2 handled by the queue, 35 implemented, 5 not yet, 24 partial
 - Interface functions (172): 61 implemented, 20 not yet, 60 nothing to do, 31 partial
-- Device features asked for (33): 4 optional, 4 required, 25 wanted
+- Device features asked for (38): 4 optional, 4 required, 30 wanted
 
 ### Record opcodes
 
@@ -132,22 +138,22 @@ All three can be called from any thread (the front end's UI thread); they take t
 | `OP_DEPTH_CLAMP` | implemented |
 | `OP_RENDER_COND` | implemented |
 | `OP_FENCE_SYNC` | implemented |
-| `OP_TF_BIND` | not yet |
-| `OP_TF_STATE` | not yet |
+| `OP_TF_BIND` | implemented |
+| `OP_TF_STATE` | implemented |
 | `OP_RAST_DISCARD` | implemented |
-| `OP_VP_SWIZZLE` | not yet |
+| `OP_VP_SWIZZLE` | partial |
 | `OP_BIND_TEX1` | partial |
 | `OP_PRIM_RESTART` | partial |
 | `OP_BIND_UBO_SMALL` | implemented |
 | `OP_BIND_VBUF1` | implemented |
-| `OP_DRAW_TEX` | not yet |
-| `OP_ALPHA_REF` | not yet |
-| `OP_PUSH_CONST` | not yet |
+| `OP_DRAW_TEX` | partial |
+| `OP_ALPHA_REF` | implemented |
+| `OP_PUSH_CONST` | implemented |
 | `OP_DLSS` | not yet |
 | `OP_MULTI_DRAW` | implemented |
 | `OP_WAIT_EVENT` | handled by the queue |
 | `OP_WAIT_SYNC` | handled by the queue |
-| `OP_PATCH_SIZE` | not yet |
+| `OP_PATCH_SIZE` | implemented |
 | `OP_LINE_WIDTH` | partial |
 | `OP_AS_BUILD` | not yet |
 | `OP_AS_COPY` | not yet |
@@ -353,12 +359,16 @@ All three can be called from any thread (the front end's UI thread); they take t
 | `feature.wideLines` | optional | SetLineWidth above 1 |
 | `vk12.samplerMirrorClampToEdge` | wanted | wrap modes MIRROR_CLAMP and MIRROR_CLAMP_TO_EDGE (without it MIRRORED_REPEAT) |
 | `feature.textureCompressionASTC_LDR` | wanted | ASTC textures as they are stored (Switch 2 games use them; the Adreno 740 has them) |
-| `feature.textureCompressionBC` | optional | BC1-7 textures as they are stored (Adreno has none: decompressing on upload is not written yet) |
+| `feature.textureCompressionBC` | optional | BC1-7 textures as they are stored; without it BC1-5 and BC7 are decoded on the CPU at upload (vkr_bc.c; DM_VK_BC=cpu forces it), BC6H is not drawn |
+| `feature.tessellationShader` | wanted | tessellation, native: patch draws with the program's hull and domain shaders (without it they are not drawn) |
+| `ext.VK_EXT_transform_feedback` | wanted | transform feedback, native (BeginTransformFeedback..., DrawTransformFeedback, TF_PRIMITIVES_WRITTEN counters); without it captures are not made |
+| `feature.multiViewport` | wanted | viewports and scissors past the first (SetViewports / SetScissors with first + count > 1) |
 | `ext.VK_EXT_external_memory_host` | wanted | memory pools on the guest's own pages, zero-copy (DM_VK_POOL=import); without it the copy backing |
 | `limit.minImportedHostPointerAlignment` | wanted | pools whose range is not aligned to it fall back to the copy backing |
 | `dcc.depthClipControl` | wanted | NVN's default depth mode (near = -w) as the device's own clip space; without it the shaders' DMSH_VK_SPEC_DEPTH_GL rewrite |
 | `ext.VK_KHR_index_type_uint8` | wanted | NVN_INDEX_TYPE_UNSIGNED_BYTE index buffers (or VK_EXT_index_type_uint8) |
-| `cbc.customBorderColors` | wanted | sampler border colors other than the three Vulkan has (not used yet) |
+| `cbc.customBorderColors` | wanted | sampler border colors other than the three Vulkan has (with customBorderColorWithoutFormat; without them the nearest of the three) |
+| `vk12.samplerFilterMinmax` | wanted | sampler reduction modes MIN and MAX (without it the average) |
 | `vk12.drawIndirectCount` | wanted | indirect-count multi-draws (MultiDrawArrays / MultiDrawElementsIndirectCount) as vkCmdDraw*IndirectCount; without it they are not drawn |
 | `feature.multiDrawIndirect` | optional | enabled when offered (indirect draws of more than one record) |
 | `feature.drawIndirectFirstInstance` | wanted | a base instance in an indirect draw's record |
@@ -369,6 +379,7 @@ All three can be called from any thread (the front end's UI thread); they take t
 | `feature.shaderStorageImageReadWithoutFormat` | wanted | storage images the translator declares with no format, read |
 | `feature.shaderStorageImageWriteWithoutFormat` | wanted | storage images the translator declares with no format, written |
 | `feature.shaderStorageImageExtendedFormats` | wanted | storage images of the extended formats (RG16F, R11G11B10F...) |
+| `feature.pipelineStatisticsQuery` | wanted | the pipeline statistics counters (INPUT_VERTICES ... CLIPPER_OUTPUT_PRIMITIVES); without it they report 0 |
 | `feature.occlusionQueryPrecise` | wanted | SAMPLES_PASSED counters as sample counts; without it a report may read 1 for any number of samples |
 
 <!-- vkr_coverage.py: generated to here -->

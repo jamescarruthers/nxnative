@@ -9,6 +9,7 @@
 // height, the winding is mirrored, and the present flips the rows; with the upper-left origin a viewport takes a negative height (y + h, -h) and the winding is kept.
 #include "vkr.h"
 #include "../nvn/dmsh_abi.h"
+#include "../nvn/dmsh_vk_abi.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -26,10 +27,10 @@ const uint8_t vkr_op_status[OP_COUNT_] = {
     [OP_BARRIER] = VKR_OP_DONE, [OP_SET_TEX_POOL] = VKR_OP_DONE, [OP_SET_SAMP_POOL] = VKR_OP_DONE, [OP_COPY_B2T] = VKR_OP_PARTIAL, [OP_COPY_STRIDE] = VKR_OP_DONE,
     [OP_BLEND_COLOR] = VKR_OP_DONE, [OP_COPY_T2B] = VKR_OP_PARTIAL, [OP_BIND_IMG] = VKR_OP_PARTIAL, [OP_COPY_T2T] = VKR_OP_PARTIAL, [OP_RESET_COUNTER] = VKR_OP_PARTIAL,
     [OP_CLEAR_TEX] = VKR_OP_PARTIAL, [OP_CLEAR_BUF] = VKR_OP_DONE, [OP_DEPTH_CLAMP] = VKR_OP_DONE, [OP_RENDER_COND] = VKR_OP_DONE, [OP_FENCE_SYNC] = VKR_OP_DONE,
-    [OP_TF_BIND] = VKR_OP_TODO, [OP_TF_STATE] = VKR_OP_TODO, [OP_RAST_DISCARD] = VKR_OP_DONE, [OP_VP_SWIZZLE] = VKR_OP_TODO, [OP_BIND_TEX1] = VKR_OP_PARTIAL,
-    [OP_PRIM_RESTART] = VKR_OP_PARTIAL, [OP_BIND_UBO_SMALL] = VKR_OP_DONE, [OP_BIND_VBUF1] = VKR_OP_DONE, [OP_DRAW_TEX] = VKR_OP_TODO, [OP_ALPHA_REF] = VKR_OP_TODO,
-    [OP_PUSH_CONST] = VKR_OP_TODO, [OP_DLSS] = VKR_OP_TODO, [OP_MULTI_DRAW] = VKR_OP_DONE, [OP_WAIT_EVENT] = VKR_OP_QUEUE, [OP_WAIT_SYNC] = VKR_OP_QUEUE,
-    [OP_PATCH_SIZE] = VKR_OP_TODO, [OP_LINE_WIDTH] = VKR_OP_PARTIAL, [OP_AS_BUILD] = VKR_OP_TODO, [OP_AS_COPY] = VKR_OP_TODO, [OP_BIND_AS] = VKR_OP_TODO,
+    [OP_TF_BIND] = VKR_OP_DONE, [OP_TF_STATE] = VKR_OP_DONE, [OP_RAST_DISCARD] = VKR_OP_DONE, [OP_VP_SWIZZLE] = VKR_OP_PARTIAL, [OP_BIND_TEX1] = VKR_OP_PARTIAL,
+    [OP_PRIM_RESTART] = VKR_OP_PARTIAL, [OP_BIND_UBO_SMALL] = VKR_OP_DONE, [OP_BIND_VBUF1] = VKR_OP_DONE, [OP_DRAW_TEX] = VKR_OP_PARTIAL, [OP_ALPHA_REF] = VKR_OP_DONE,
+    [OP_PUSH_CONST] = VKR_OP_DONE, [OP_DLSS] = VKR_OP_TODO, [OP_MULTI_DRAW] = VKR_OP_DONE, [OP_WAIT_EVENT] = VKR_OP_QUEUE, [OP_WAIT_SYNC] = VKR_OP_QUEUE,
+    [OP_PATCH_SIZE] = VKR_OP_DONE, [OP_LINE_WIDTH] = VKR_OP_PARTIAL, [OP_AS_BUILD] = VKR_OP_TODO, [OP_AS_COPY] = VKR_OP_TODO, [OP_BIND_AS] = VKR_OP_TODO,
     [OP_RT_DISPATCH] = VKR_OP_TODO, [OP_DEPTH_BOUNDS] = VKR_OP_PARTIAL, [OP_REPORT_VALUE] = VKR_OP_DONE,
 };
 
@@ -48,12 +49,18 @@ typedef struct qstate {
     range_t ubo[NSTAGE][UBO_SLOTS], ssbo[NSTAGE][SSBO_SLOTS];
     uint64_t tex[NSTAGE][TEX_SLOTS], samp[NSTAGE][SAMP_SLOTS], img[NSTAGE][IMG_SLOTS];
     int tex_base, samp_base;
-    float vp[4]; int origin_ll; float dr[2];
+    float vp[16][4]; int nvp; int origin_ll; float dr[2];   // the viewports set (nvp: one past the highest set; the first: vp[0])
     p_scissor sc;
     uint32_t st_cmp[2], st_wm[2], st_ref[2];                    // front, back
     p_poly_offset po; float blend_color[4]; p_prim_restart restart; int rast_discard; float line_width; p_depth_bounds dbnd; int depth_clamp;
     int rc_skip;                                                // a render-enable block evaluated false is active: draws and clears are dropped
-    int occ_on;                                                 // samples-passed counting has begun
+    uint64_t *ctr; int ctr_on[VKR_NCOUNTERS];                   // the queue's counters (vkr.h VKR_C_*; written by the completion thread) and whether counting has begun
+    float alpha_ref;                                            // SetAlphaRef
+    uint8_t push[2][DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE];         // NVN2 push constants: the graphics and the compute group's c[24] (p_push_const)
+    int patch_n;                                                // SetPatchSize: control points of a patch
+    uint8_t vp_sw[16][4];                                       // each viewport's swizzle, XOR the identity (p_vp_swizzle)
+    range_t tf_buf[4]; uint64_t tf_ctl; int tf_on, tf_fresh;    // transform feedback: the bound buffers, the game's control buffer, capturing (begun and not paused), begun and not drawn yet
+    uint64_t tf_last_ctl; uint32_t tf_last_stride;              // the last capture's control buffer and its buffer 0 stride (DrawTransformFeedback)
 } qstate;
 static qstate *g_queues, *S;
 static int g_dev_origin_ll = 1, g_depth_zero;
@@ -61,9 +68,9 @@ static int g_dcc_use = 1;   // tests turn it off to run the specialization-const
 void vkr_test_depth_clip_control(int on) { g_dcc_use = on != 0; }
 
 static void state_reset(qstate *q) {
-    uint64_t serial = q->serial; qstate *next = q->next; int qo = q->q_origin_ll;
+    uint64_t serial = q->serial; qstate *next = q->next; int qo = q->q_origin_ll; uint64_t *ctr = q->ctr;
     memset(q, 0, sizeof *q);
-    q->serial = serial; q->next = next; q->q_origin_ll = qo; q->origin_ll = qo;
+    q->serial = serial; q->next = next; q->q_origin_ll = qo; q->origin_ll = qo; q->ctr = ctr; q->patch_n = 1;
     for (int i = 0; i < 8; i++) { q->blend[i].target = (uint64_t)i; q->blend[i].src_rgb = q->blend[i].src_a = 2; q->blend[i].dst_rgb = q->blend[i].dst_a = 1; q->blend[i].eq_rgb = q->blend[i].eq_a = 1; }
     q->color.logic_op = 3; q->color.alpha_func = 8;
     q->chmask.mask = 0xffffffffu;
@@ -74,12 +81,13 @@ static void state_reset(qstate *q) {
     for (int f = 0; f < 2; f++) { q->st_cmp[f] = 0xff; q->st_wm[f] = 0xff; q->st_ref[f] = 0; }
     q->dr[0] = 0.f; q->dr[1] = 1.f; q->line_width = 1.f;
     q->sc = (p_scissor){0, 0, 0x7fff0000, 0x7fff0000};
-    q->vp[2] = q->vp[3] = 0.f;
+    q->vp[0][2] = q->vp[0][3] = 0.f; q->nvp = 1;
 }
 static qstate *queue_state(uint64_t serial) {
     for (qstate *q = g_queues; q; q = q->next) if (q->serial == serial) return q;
     qstate *q = calloc(1, sizeof *q);
     q->serial = serial; q->q_origin_ll = g_dev_origin_ll; q->next = g_queues; g_queues = q;
+    q->ctr = calloc(VKR_NCOUNTERS, sizeof *q->ctr);
     state_reset(q);
     return q;
 }
@@ -87,7 +95,7 @@ static qstate *cur(void) { if (!S) S = queue_state(0); return S; }
 
 // ---------- the open command buffer's replay state ----------
 enum { D_VP = 1, D_SC = 2, D_RAST = 4, D_DS = 8, D_BLENDC = 16, D_BIAS = 32, D_DBND = 64, D_ALL = 127 };
-typedef struct { VkDescriptorType type; VkBuffer buf; VkDeviceSize off, range; VkImageView view; VkSampler samp; VkImageLayout layout; } dslot;   // layout 0: SHADER_READ_ONLY_OPTIMAL
+typedef struct { VkDescriptorType type; VkBuffer buf; VkDeviceSize off, range; VkImageView view; VkSampler samp; VkImageLayout layout; VkBufferView bv; } dslot;   // layout 0: SHADER_READ_ONLY_OPTIMAL; bv: a texel buffer
 static struct {
     int open;                                                   // a render pass is open
     uint32_t w, h;                                              // its render area (also the target size a pending clear is checked against)
@@ -97,7 +105,9 @@ static struct {
     VkDescriptorSetLayout set_layout[VKR_STAGES]; VkDescriptorSet set[VKR_STAGES]; dslot *last[VKR_STAGES]; int nlast[VKR_STAGES];
     VkBuffer sup_buf; VkDeviceSize sup_off; float sup_w, sup_h;   // the support buffer block of this submission
     VkPipeline cpipe;                                             // the compute pipeline bound
-    int q_active; VkQueryPool q_pool; uint32_t q_idx;             // an occlusion query counting this pass's draws (ended with the pass, or at a counter reset or report)
+    int q_active[VKR_NQP]; VkQueryPool q_pool[VKR_NQP]; uint32_t q_idx[VKR_NQP];   // the queries counting this pass's draws (VKR_QP_*: ended with the pass, or at a counter reset or report)
+    int xfb_active, xfb_n; uint64_t xfb_ctl; VkBool32 xfb_used[4];// a transform feedback capture is active in this pass (one pipeline: any change ends the pass) and its control buffer
+    int push_ok[2]; VkBuffer push_buf[2]; VkDeviceSize push_off[2];   // the push constant blocks of this submission as the queue's state has them (cleared by OP_PUSH_CONST)
 } R;
 static vkr_buffer g_zero;                                       // 64 KiB of zeros: unbound uniform buffers, the driver bank, missing vertex streams
 static VkImage g_dummy_img; static VkDeviceMemory g_dummy_mem; static VkImageView g_dummy_view[8]; static int g_dummy_ready;
@@ -138,7 +148,12 @@ static VkImageView dummy_view(VkCommandBuffer cb, int vt) {
 }
 
 // ---------- barriers ----------
-static void barrier_if_needed(VkCommandBuffer cb) { if (R.need_barrier) { vkr_barrier_all(cb); R.need_barrier = 0; } }
+// need_barrier: 1 any earlier command may have written (a pass, a transfer: the full barrier); 2 only compute shaders wrote since the last barrier (a dispatch: its shader writes)
+static void barrier_if_needed(VkCommandBuffer cb) {
+    if (R.need_barrier == 2) vkr_barrier_from(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    else if (R.need_barrier) vkr_barrier_all(cb);
+    R.need_barrier = 0;
+}
 static void barrier_host(VkCommandBuffer cb) {
     VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
     VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 1, &m, 0, NULL, 0, NULL};
@@ -184,22 +199,61 @@ static int pending_clears(void) { int p = R.clr_d || R.clr_s; for (int i = 0; i 
 // gets there. Here each run of draws inside one pass is a Vulkan occlusion query (a segment); a segment ends at the end of its pass, at a reset and at a report, and the
 // completion thread adds each segment's result to the count in record order (vkr_submit.c run_post). Counting starts at the first reset or, for a game that never resets, at
 // the first report (the GPU's counter runs from the queue's creation, so such a game reads the difference of two reports): as nvn_mtl.m does
-static void occ_end(void) {
-    if (!R.q_active) return;
-    vkCmdEndQuery(vkr_cb(), R.q_pool, R.q_idx);
-    vkr_sub_post_query(VKR_Q_SEGMENT, R.q_pool, R.q_idx, 0);
-    R.q_active = 0;
+// TF_PRIMITIVES_WRITTEN is the same with a transform feedback stream query (stream 0, whose first result is the primitives written); the pipeline statistics (INPUT_VERTICES ...
+// CLIPPER_OUTPUT_PRIMITIVES) and PRIMITIVES_GENERATED (the clipper's invocations: what the last stage before the rasterizer emitted; VK_EXT_primitives_generated_query would also
+// count under rasterizer discard, but phones are not probed for it) with one pipeline statistics query for all of them. Nothing in NVN's set is counted outside a pass (they count
+// draws). Each NVN queue has its own counters (qstate ctr)
+const uint32_t vkr_stat_bit[VKR_NSTATS] = {
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT, VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,   // NVN counts hull invocations (one per output control point): Vulkan counts patches
+    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+    0,   // TESS_EVALUATION_SHADER_PRIMITIVES: no Vulkan statistic
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT};
+static int qp_of(int c) { return c == VKR_C_SAMPLES ? VKR_QP_OCC : c == VKR_C_TF_WRITTEN ? VKR_QP_XFB : VKR_QP_STAT; }
+static void seg_end(int k) {
+    if (!R.q_active[k]) return;
+    if (k == VKR_QP_XFB) vkCmdEndQueryIndexedEXT(vkr_cb(), R.q_pool[k], R.q_idx[k], 0); else vkCmdEndQuery(vkr_cb(), R.q_pool[k], R.q_idx[k]);
+    vkr_sub_post_query(VKR_Q_SEGMENT, cur()->ctr, k == VKR_QP_XFB ? VKR_C_TF_WRITTEN : k == VKR_QP_STAT ? VKR_C_STAT0 : VKR_C_SAMPLES, R.q_pool[k], R.q_idx[k], 0);
+    R.q_active[k] = 0;
 }
+static void occ_end(void) { seg_end(VKR_QP_OCC); seg_end(VKR_QP_XFB); seg_end(VKR_QP_STAT); }
 static void occ_begin(VkCommandBuffer cb) {   // before a draw, inside its pass
-    if (!cur()->occ_on || R.q_active) return;
-    if (!vkr_sub_query(&R.q_pool, &R.q_idx)) return;
-    vkCmdBeginQuery(cb, R.q_pool, R.q_idx, g_vk.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-    R.q_active = 1;
+    qstate *q = cur();
+    if (q->ctr_on[VKR_C_SAMPLES] && !R.q_active[VKR_QP_OCC] && vkr_sub_query(VKR_QP_OCC, &R.q_pool[VKR_QP_OCC], &R.q_idx[VKR_QP_OCC])) {
+        vkCmdBeginQuery(cb, R.q_pool[VKR_QP_OCC], R.q_idx[VKR_QP_OCC], g_vk.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        R.q_active[VKR_QP_OCC] = 1;
+    }
+    if (q->ctr_on[VKR_C_TF_WRITTEN] && g_vk.xfb_query && !R.q_active[VKR_QP_XFB] && vkr_sub_query(VKR_QP_XFB, &R.q_pool[VKR_QP_XFB], &R.q_idx[VKR_QP_XFB])) {
+        vkCmdBeginQueryIndexedEXT(cb, R.q_pool[VKR_QP_XFB], R.q_idx[VKR_QP_XFB], 0, 0);
+        R.q_active[VKR_QP_XFB] = 1;
+    }
+    int stats = q->ctr_on[VKR_C_PRIM_GEN]; for (int i = 0; i < VKR_NSTATS; i++) stats |= q->ctr_on[VKR_C_STAT0 + i];
+    if (q->ctr_on[VKR_C_PRIM_GEN] && q->rast_discard) VKR_RED_ONCE("PRIMITIVES_GENERATED under rasterizer discard: the clipper counts none");
+    if (stats && !R.q_active[VKR_QP_STAT] && vkr_sub_query(VKR_QP_STAT, &R.q_pool[VKR_QP_STAT], &R.q_idx[VKR_QP_STAT])) {
+        vkCmdBeginQuery(cb, R.q_pool[VKR_QP_STAT], R.q_idx[VKR_QP_STAT], 0);
+        R.q_active[VKR_QP_STAT] = 1;
+    }
+}
+static int counter_kind(uint32_t type) {   // VKR_C_* of an NVN counter the replay counts with queries; -1 = none
+    if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) return VKR_C_SAMPLES;
+    if (type == 0xE && g_vk.xfb_query) return VKR_C_TF_WRITTEN;   // NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
+    if (type == 0xD && (g_vk.stat_bits & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)) return VKR_C_PRIM_GEN;   // NVN_COUNTER_TYPE_PRIMITIVES_GENERATED
+    if (type >= 2 && type < 2 + VKR_NSTATS && (vkr_stat_bit[type - 2] & g_vk.stat_bits)) {
+        if (type == 5) VKR_RED_ONCE("TESS_CONTROL_SHADER_INVOCATIONS counts hull shader patches (Vulkan's statistic), not invocations");
+        return VKR_C_STAT0 + (int)type - 2;
+    }
+    return -1;
 }
 static void counter_reset(uint32_t type) {
-    if (type != NVN_COUNTER_TYPE_SAMPLES_PASSED) { VKR_RED_ONCE("ResetCounter of counter type %u (statistics other than samples passed) is not replayed", type); return; }
-    occ_end(); cur()->occ_on = 1;
-    vkr_sub_post_query(VKR_Q_ZERO, VK_NULL_HANDLE, 0, 0);
+    int c = counter_kind(type);
+    if (c < 0) {
+        VKR_RED_ONCE("ResetCounter of counter type %u is not replayed (%s): reports of it write 0", type, type == 0xF ? "ZCULL_STATS: no Vulkan equivalent" : type == 9 ? "TESS_EVALUATION_SHADER_PRIMITIVES: no Vulkan statistic" :
+                      type == 0xE ? "no transform feedback queries on this device" : "no pipelineStatisticsQuery on this device, or its stage");
+        return;
+    }
+    seg_end(qp_of(c)); cur()->ctr_on[c] = 1;
+    vkr_sub_post_query(VKR_Q_ZERO, cur()->ctr, c, VK_NULL_HANDLE, 0, 0);
 }
 
 // ---------- the render condition (SetRenderEnable / SetRenderEnableConditional) ----------
@@ -236,8 +290,20 @@ static void render_cond(const p_render_cond *rc) {
     cur()->rc_skip = known && (rc->mode ? x == y : x != y);   // mode 0 draws if equal, 1 if not equal
 }
 
+// The capture active in the pass ends with it: its counters (the bytes written to each buffer) go to the game's control buffer, words 0-3, which NVN keeps as the buffers' offsets
+static void xfb_end(void) {
+    if (!R.xfb_active) return;
+    VkBuffer cb4[4]; VkDeviceSize co[4]; void *b; uint64_t o;
+    if (mtl_addr(R.xfb_ctl, 16, &b, &o) && !(o & 3)) {
+        for (int i = 0; i < R.xfb_n; i++) { cb4[i] = R.xfb_used[i] ? (VkBuffer)b : VK_NULL_HANDLE; co[i] = o + 4 * (VkDeviceSize)i; }
+        vkCmdEndTransformFeedbackEXT(vkr_cb(), 0, (uint32_t)R.xfb_n, cb4, co);
+        vkr_pool_note_gpu_write(R.xfb_ctl, 16);
+    } else { VKR_RED_ONCE("a transform feedback control buffer at %#llx is in no memory pool (or not 4-byte aligned): its offsets are not kept", (unsigned long long)R.xfb_ctl); vkCmdEndTransformFeedbackEXT(vkr_cb(), 0, 0, NULL, NULL); }
+    R.xfb_active = 0;
+}
 static void pass_end_raw(void) {
     if (!R.open) return;
+    xfb_end();
     occ_end();
     vkCmdEndRendering(vkr_cb());
     R.open = 0; R.need_barrier = 1;
@@ -249,7 +315,7 @@ static int pass_begin(void) {
     barrier_if_needed(cb);
     uint32_t w = 0, h = 0;
     if (!rt_size(&w, &h)) {   // no target: a pass of the viewport's size (rasterizer side effects only)
-        w = q->vp[2] > 0 ? (uint32_t)q->vp[2] : 1; h = q->vp[3] > 0 ? (uint32_t)q->vp[3] : 1;
+        w = q->vp[0][2] > 0 ? (uint32_t)q->vp[0][2] : 1; h = q->vp[0][3] > 0 ? (uint32_t)q->vp[0][3] : 1;
     }
     VkRenderingAttachmentInfo ca[8], da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, sa = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     for (int i = 0; i < q->rt_n; i++) {
@@ -292,7 +358,8 @@ void vkr_exec_end_pass(void) {
 void vkr_exec_sub_begin(void) {
     memset(R.set, 0, sizeof R.set); memset(R.set_layout, 0, sizeof R.set_layout);
     for (int i = 0; i < VKR_STAGES; i++) { free(R.last[i]); R.last[i] = NULL; R.nlast[i] = 0; }
-    R.pipe = VK_NULL_HANDLE; R.dirty = D_ALL; R.need_barrier = 1; R.sup_buf = VK_NULL_HANDLE; R.open = 0; R.q_active = 0; R.cpipe = VK_NULL_HANDLE;
+    R.pipe = VK_NULL_HANDLE; R.dirty = D_ALL; R.need_barrier = 1; R.sup_buf = VK_NULL_HANDLE; R.open = 0; R.cpipe = VK_NULL_HANDLE; R.xfb_active = 0;
+    memset(R.q_active, 0, sizeof R.q_active); memset(R.push_ok, 0, sizeof R.push_ok);
 }
 void vkr_exec_sub_end(void) {
     vkr_exec_end_pass();
@@ -387,13 +454,26 @@ static int topo_class(VkPrimitiveTopology t) {
 // ---------- dynamic state ----------
 static void set_dynamic(VkCommandBuffer cb, VkPrimitiveTopology topo) {
     qstate *q = cur();
+    // viewports past the first (a shader's ViewportIndex picks one; multiViewport): as many as were set, each with the one depth range (the record keeps SetDepthRanges' first
+    // only) and, as the record keeps only the first scissor too, the scissor on viewport 0 and the whole target on the others; their counts must match
+    uint32_t nvp = g_vk.multi_viewport && q->nvp > 1 ? (uint32_t)q->nvp : 1;
+    if (q->nvp > 1 && !g_vk.multi_viewport) VKR_RED_ONCE("viewports past the first are not replayed (no multiViewport on this device)");
     if (R.dirty & D_VP) {
-        float x = q->vp[0], y = q->vp[1], w = q->vp[2], h = q->vp[3];
-        if (w <= 0.f || h <= 0.f) { w = (float)R.w; h = (float)R.h; x = y = 0.f; }   // no viewport set: the target
         float n = q->dr[0], f = q->dr[1];
         if (n < 0.f || n > 1.f || f < 0.f || f > 1.f) { VKR_RED_ONCE("depth range [%g, %g] is clamped to [0, 1] (VK_EXT_depth_range_unrestricted is not used)", n, f); n = n < 0.f ? 0.f : n > 1.f ? 1.f : n; f = f < 0.f ? 0.f : f > 1.f ? 1.f : f; }
-        VkViewport v = q->origin_ll ? (VkViewport){x, y, w, h, n, f} : (VkViewport){x, y + h, w, -h, n, f};
-        vkCmdSetViewportWithCount(cb, 1, &v);
+        VkViewport v[16];
+        for (uint32_t i = 0; i < nvp; i++) {
+            float x = q->vp[i][0], y = q->vp[i][1], w = q->vp[i][2], h = q->vp[i][3];
+            if (w <= 0.f || h <= 0.f) { w = (float)R.w; h = (float)R.h; x = y = 0.f; }   // no viewport set: the target
+            // the swizzle: NEGATIVE_Y alone (clip y negated, how a GL-heritage renderer flips its picture; Absolum) mirrors the viewport, as nvn_mtl.m does; any other swizzle
+            // needs VK_NV_viewport_swizzle, which only NVIDIA's drivers have (not Adreno): drawn unswizzled
+            uint32_t sw; memcpy(&sw, q->vp_sw[i], 4);
+            int flip = !q->origin_ll;
+            if (sw == 0x100) flip = !flip;
+            else if (sw) VKR_RED_ONCE("viewport swizzle %d,%d,%d,%d is not replayed (only NEGATIVE_Y on y; VK_NV_viewport_swizzle is NVIDIA's): drawn unswizzled", q->vp_sw[i][0], q->vp_sw[i][1] ^ 2, q->vp_sw[i][2] ^ 4, q->vp_sw[i][3] ^ 6);
+            v[i] = !flip ? (VkViewport){x, y, w, h, n, f} : (VkViewport){x, y + h, w, -h, n, f};
+        }
+        vkCmdSetViewportWithCount(cb, nvp, v);
     }
     if (R.dirty & D_SC) {
         int64_t x0 = q->sc.x > 0 ? q->sc.x : 0, y0 = q->sc.y > 0 ? q->sc.y : 0, x1 = (int64_t)q->sc.x + q->sc.w, y1 = (int64_t)q->sc.y + q->sc.h;
@@ -401,8 +481,9 @@ static void set_dynamic(VkCommandBuffer cb, VkPrimitiveTopology topo) {
         if (y1 > R.h) y1 = R.h;
         if (x1 < x0) x1 = x0;
         if (y1 < y0) y1 = y0;
-        VkRect2D s = {{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
-        vkCmdSetScissorWithCount(cb, 1, &s);
+        VkRect2D s[16] = {{{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}}};
+        for (uint32_t i = 1; i < nvp; i++) s[i] = (VkRect2D){{0, 0}, {R.w, R.h}};
+        vkCmdSetScissorWithCount(cb, nvp, s);
     }
     vkCmdSetPrimitiveTopology(cb, topo);
     if (R.dirty & D_RAST) {
@@ -446,7 +527,7 @@ static void set_dynamic(VkCommandBuffer cb, VkPrimitiveTopology topo) {
 // The support buffer (Ryujinx's SupportBuffer, the translator's "support" binding): no alpha test, no BGRA targets, the viewport's inverse and size, render scales 1
 static int support_block(VkBuffer *buf, VkDeviceSize *off) {
     qstate *q = cur();
-    float w = q->vp[2] > 0 ? q->vp[2] : (float)R.w, h = q->vp[3] > 0 ? q->vp[3] : (float)R.h;
+    float w = q->vp[0][2] > 0 ? q->vp[0][2] : (float)R.w, h = q->vp[0][3] > 0 ? q->vp[0][3] : (float)R.h;
     if (R.sup_buf && R.sup_w == w && R.sup_h == h) { *buf = R.sup_buf; *off = R.sup_off; return 1; }
     void *map;
     if (!vkr_scratch(1392, g_vk.props.limits.minUniformBufferOffsetAlignment, buf, off, &map)) return 0;
@@ -456,6 +537,15 @@ static int support_block(VkBuffer *buf, VkDeviceSize *off) {
     for (int i = 0; i < 73; i++) { float one = 1.f; memcpy(b + 192 + 16 * i, &one, 4); }
     R.sup_buf = *buf; R.sup_off = *off; R.sup_w = w; R.sup_h = h;
     return 1;
+}
+// The push constant block of a stage group (graphics 0, compute 1) as a uniform buffer, copied from the queue's state once per change in a submission (nvn_mtl.m NVN_RB_PUSH)
+static int push_block(int g, VkBuffer *buf, VkDeviceSize *off) {
+    if (!R.push_ok[g]) {
+        void *map;
+        if (!vkr_scratch(sizeof cur()->push[g], g_vk.props.limits.minUniformBufferOffsetAlignment, &R.push_buf[g], &R.push_off[g], &map)) return 0;
+        memcpy(map, cur()->push[g], sizeof cur()->push[g]); R.push_ok[g] = 1;
+    }
+    *buf = R.push_buf[g]; *off = R.push_off[g]; return 1;
 }
 // One stage's descriptors as slots; returns -1 when the draw cannot be made (a binding this replay cannot fill), else whether a texture must leave the pass (needs a layout change)
 typedef struct { vkr_tex *x; VkImageLayout layout; } tex_use;   // a texture a stage reads (SHADER_READ_ONLY_OPTIMAL) or an image it reads and writes (GENERAL)
@@ -481,8 +571,35 @@ static int stage_slots(int st, const vkr_shader *s, dslot *out, tex_use *uses, i
             }
             case VKR_BIND_C1: d->buf = s->has_c1 ? s->c1.buf : g_zero.buf; d->off = 0; d->range = 65536; break;
             case VKR_BIND_DRVCB:
+                if (b->reg == DMSH_PUSH_BANK) { if (!push_block(st == VKR_CS, &d->buf, &d->off)) return -1; d->range = sizeof q->push[0]; break; }   // NVN2 push constants, c[24]
                 VKR_RED_ONCE("the driver bank c%d is bound as zeros (the c0 / c2 driver tables are not filled on Vulkan yet)", b->reg);
                 d->buf = g_zero.buf; d->off = 0; d->range = 65536; break;
+            case VKR_BIND_TBIAS:   // the buffer textures' element offsets: 0, as every texel buffer view starts at its texture's own address (vkr_tex_buffer_view)
+                d->buf = g_zero.buf; d->off = 0; d->range = 65536; break;
+            case VKR_BIND_SBUF_PUSH: {   // a storage buffer whose address the game pushed (c[24] at byte off): the rest of its memory pool from there
+                uint64_t a = 0; void *buf; uint64_t off;
+                if (b->off >= 0 && b->off + 8 <= (int)sizeof q->push[0]) memcpy(&a, q->push[st == VKR_CS] + b->off, 8);
+                VkDeviceSize al = g_vk.props.limits.minStorageBufferOffsetAlignment ? g_vk.props.limits.minStorageBufferOffsetAlignment : 1;
+                if (a && mtl_addr(a, MTL_LEN_UNKNOWN, &buf, &off) && !(off % al)) {
+                    vkr_pool *pl; uint64_t po; VkDeviceSize n = vkr_pool_find(a, 1, &pl, &po) ? pl->size - po : 65536;
+                    d->buf = (VkBuffer)buf; d->off = off; d->range = n < g_vk.props.limits.maxStorageBufferRange ? n : g_vk.props.limits.maxStorageBufferRange;
+                    if (b->rw && !probe_only) vkr_pool_note_gpu_write(a, d->range);
+                } else {
+                    if (a) VKR_RED_ONCE("a pushed storage buffer address %#llx is in no memory pool (or not aligned): zeros are bound", (unsigned long long)a);
+                    d->buf = g_zero.buf; d->off = 0; d->range = 65536;
+                }
+                break;
+            }
+            case VKR_BIND_TBUF: {   // a buffer texture in a texture slot: a uniform texel buffer over its storage
+                if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) { VKR_RED_ONCE("shader %s: a buffer texture of descriptor type %d", s->key, b->type); return -1; }
+                uint64_t h = b->reg >= 0 && b->reg < TEX_SLOTS ? q->tex[st][b->reg] : 0;
+                vkr_reg_tex rt;
+                if (!probe_only) {
+                    d->bv = h && vkr_reg_tex_get(q->tex_base + (int)(h & 0xfffff), &rt) ? vkr_tex_buffer_view(&rt.copy, 0) : VK_NULL_HANDLE;
+                    if (!d->bv) { VKR_RED_ONCE("buffer texture ID %d (stage %d slot %d) has no texel buffer view: the %s is skipped", (int)(h & 0xfffff), st, b->reg, st == VKR_CS ? "dispatch" : "draw"); return -1; }
+                }
+                break;
+            }
             case VKR_BIND_SUPPORT: if (!support_block(&d->buf, &d->off)) return -1; d->range = 1392; break;
             case VKR_BIND_TEX: {
                 if (b->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) { VKR_RED_ONCE("texture binding of descriptor type %d is not bound yet", b->type); return -1; }
@@ -534,8 +651,17 @@ static int stage_slots(int st, const vkr_shader *s, dslot *out, tex_use *uses, i
                 break;
             }
             case VKR_BIND_IMG: {   // an image slot (nvnCommandBufferBindImage: the handle is the image ID, registered in the texture pool by RegisterImage)
-                if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { VKR_RED_ONCE("shader %s: an image of descriptor type %d (buffer images) is not bound yet", s->key, b->type); return -1; }
                 uint64_t h = b->reg >= 0 && b->reg < IMG_SLOTS ? q->img[st][b->reg] : 0;
+                if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {   // a buffer image: a storage texel buffer over the buffer texture's storage
+                    vkr_reg_tex rt;
+                    if (!probe_only) {
+                        d->bv = h && vkr_reg_tex_get(q->tex_base + (int)(h & 0xfffff), &rt) ? vkr_tex_buffer_view(&rt.copy, 1) : VK_NULL_HANDLE;
+                        if (!d->bv) { VKR_RED_ONCE("buffer image ID %d (stage %d slot %d) has no storage texel buffer view: skipped", (int)(h & 0xfffff), st, b->reg); return -1; }
+                        if (b->rw) vkr_pool_note_gpu_write((uint64_t)(uintptr_t)rt.copy.mem, (uint64_t)rt.copy.d.width * (uint64_t)nvn_fmt_bpb(rt.copy.d.format, &(int){0}, &(int){0}));
+                    }
+                    break;
+                }
+                if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { VKR_RED_ONCE("shader %s: an image of descriptor type %d is not bound", s->key, b->type); return -1; }
                 vkr_reg_tex rt; vkr_tex *x = h && vkr_reg_tex_get(q->tex_base + (int)(h & 0xfffff), &rt) ? vkr_tex_get(&rt.copy) : NULL;
                 if (!x) { VKR_RED_ONCE("image ID %d (stage %d slot %d) is not registered: the %s is skipped", (int)(h & 0xfffff), st, b->reg, st == VKR_CS ? "dispatch" : "draw"); return -1; }
                 if (x->cpu_dirty || x->layout != VK_IMAGE_LAYOUT_GENERAL) leave = 1;
@@ -568,6 +694,7 @@ static VkDescriptorSet stage_set(int st, const vkr_prog *pg, dslot *sl, int n) {
         if (b->kind == VKR_BIND_SAMP_TEX) continue;
         w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, (uint32_t)b->binding, 0, 1, b->type, NULL, NULL, NULL};
         if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { bi[i] = (VkDescriptorBufferInfo){sl[i].buf, sl[i].off, sl[i].range}; w[nw].pBufferInfo = &bi[i]; }
+        else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) w[nw].pTexelBufferView = &sl[i].bv;
         else { ii[i] = (VkDescriptorImageInfo){sl[i].samp, sl[i].view, sl[i].layout ? sl[i].layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; w[nw].pImageInfo = &ii[i]; }
         nw++;
     }
@@ -576,6 +703,43 @@ static VkDescriptorSet stage_set(int st, const vkr_prog *pg, dslot *sl, int n) {
     free(R.last[st]); R.last[st] = malloc(sizeof *sl * (size_t)(n ? n : 1)); memcpy(R.last[st], sl, sizeof *sl * (size_t)n); R.nlast[st] = n;
     R.set[st] = ds; R.set_layout[st] = pg->set_layout[st];
     return ds;
+}
+
+// ---------- transform feedback ----------
+// NVN: BindTransformFeedbackBuffers, then Begin / Pause / Resume / End with the game's control buffer, whose words 0-3 hold each buffer's offset in bytes: exactly Vulkan's counter
+// buffers. A Begin starts from offset 0 (no counters read); every capture after it starts from the offsets the one before wrote (xfb_end)
+static void xfb_begin(VkCommandBuffer cb, const vkr_prog *pg) {
+    qstate *q = cur();
+    R.xfb_n = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        R.xfb_used[b] = 0;
+        if (!pg->tf_stride[b]) continue;
+        range_t r = q->tf_buf[b]; void *buf; uint64_t off;
+        if (!r.addr || !r.size || !mtl_addr(r.addr, r.size, &buf, &off) || (off & 3)) { VKR_RED_ONCE("transform feedback buffer %u at %#llx is in no memory pool (or not 4-byte aligned): not captured", b, (unsigned long long)r.addr); continue; }
+        VkDeviceSize sz = r.size & ~3ull;
+        vkCmdBindTransformFeedbackBuffersEXT(cb, b, 1, (VkBuffer *)&buf, &off, &sz);
+        vkr_pool_note_gpu_write(r.addr, r.size);
+        R.xfb_used[b] = 1; R.xfb_n = (int)b + 1;
+    }
+    // counter buffers only for the buffers bound (VK_NULL_HANDLE for the others: their control words stay as they are, and a counter of an unbound buffer is undefined)
+    VkBuffer cb4[4]; VkDeviceSize co[4]; void *b; uint64_t o;
+    if (!q->tf_fresh && mtl_addr(q->tf_ctl, 16, &b, &o) && !(o & 3)) {
+        for (int i = 0; i < R.xfb_n; i++) { cb4[i] = R.xfb_used[i] ? (VkBuffer)b : VK_NULL_HANDLE; co[i] = o + 4 * (VkDeviceSize)i; }
+        vkCmdBeginTransformFeedbackEXT(cb, 0, (uint32_t)R.xfb_n, cb4, co);
+    } else vkCmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+    q->tf_fresh = 0; q->tf_last_ctl = q->tf_ctl; q->tf_last_stride = pg->tf_stride[0];
+    R.xfb_active = 1; R.xfb_ctl = q->tf_ctl;
+}
+static void tf_state(const p_tf_state *t) {
+    qstate *q = cur();
+    if (t->what == 0 || t->what == 3) {   // begin (offsets from 0), resume (from the control buffer's)
+        if (q->tf_on) VKR_RED_ONCE("transform feedback begun while it is active");
+        q->tf_on = 1; q->tf_ctl = t->ctl; q->tf_fresh = t->what == 0;
+    } else if (t->what == 1 || t->what == 2) {   // end, pause: the active capture ends with its pass, its offsets kept in the control buffer
+        if (R.xfb_active) pass_end_raw();
+        else if (q->tf_on && q->tf_fresh) mtl_sub_fill(q->tf_ctl, 16, 0);   // begun and nothing drawn: the offsets are 0
+        q->tf_on = 0; q->tf_fresh = 0;
+    } else VKR_RED_ONCE("transform feedback state %d", t->what);
 }
 
 // ---------- draws ----------
@@ -589,8 +753,9 @@ static void draw(const draw_args *a) {
     if (!pg) return;   // red line at the program's first use
     if (!pg->sh[0]) { VKR_RED_ONCE("a draw with a compute program bound to the graphics stages: skipped"); return; }
     if (a->prim < 0 || a->prim > 14) { VKR_RED_ONCE("draw primitive %d: skipped", a->prim); return; }
-    if (a->prim == 0xe) { VKR_RED_ONCE("patch draws (tessellation) are not replayed yet: skipped"); return; }
-    if (q->color.alpha_func != 8) VKR_RED_ONCE("the alpha test (function %d) is not replayed yet (a specialization constant per compare function, docs/reference/shaders.md)", q->color.alpha_func);
+    int tess = pg->sh[3] && pg->sh[4];
+    if ((a->prim == 0xe) != tess) { VKR_RED_ONCE("a draw of primitive %d with a program %s tessellation stages: skipped (patches go with a hull and a domain shader)", a->prim, tess ? "with" : "without"); return; }
+    if (tess && (q->patch_n < 1 || q->patch_n > (int)g_vk.props.limits.maxTessellationPatchSize)) { VKR_RED_ONCE("patch size %d past the device's %u: skipped", q->patch_n, g_vk.props.limits.maxTessellationPatchSize); return; }
     if (!zero_ready()) return;
     VkCommandBuffer cb = vkr_cb();
     // the resources: a texture that needs an upload or a layout change leaves the pass first
@@ -641,8 +806,10 @@ static void draw(const draw_args *a) {
     k.depth_clamp = q->depth_clamp != 0;
     k.depth_gl = !g_depth_zero;
     k.depth_dcc = g_vk.dcc && g_dcc_use;
-    if (k.depth_gl && !k.depth_dcc && !pg->sh[pg->sh[2] ? 2 : 0]->depth_spec) VKR_RED_ONCE("NVN's GL depth mode with neither depth clip control nor the shader's DMSH_VK_SPEC_DEPTH_GL constant: depth is taken as [0, 1]");
+    if (k.depth_gl && !k.depth_dcc && !pg->sh[pg->sh[2] ? 2 : pg->sh[4] ? 4 : 0]->depth_spec) VKR_RED_ONCE("NVN's GL depth mode with neither depth clip control nor the shader's DMSH_VK_SPEC_DEPTH_GL constant: depth is taken as [0, 1]");
     k.alpha_to_coverage = q->ms.a2c != 0;
+    k.alpha_func = (uint8_t)(q->color.alpha_func >= 1 && q->color.alpha_func <= 8 ? q->color.alpha_func : 8);   // NVN_ALPHA_FUNC_*, 8 always: the pixel shader's DMSH_VK_SPEC_ALPHA_FUNC
+    k.patch_cp = (uint8_t)(tess ? q->patch_n : 0);
     VkPrimitiveTopology topo = (VkPrimitiveTopology)k_topo[a->prim];
     int special = k_topo[a->prim] == 0xff;   // quads, quad strips, line loops: drawn through an index list
     if (special) topo = a->prim == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -674,7 +841,14 @@ static void draw(const draw_args *a) {
     VkPipeline pipe = vkr_pipe_get(&k, pg);
     for (int st = 0; st < VKR_STAGES; st++) if (!pipe) free(sl[st]);
     if (!pipe) return;
+    // transform feedback: a capture stays active over the draws of one pipeline in one pass (no pipeline may be bound while one is); another pipeline ends the pass, and so the
+    // capture, whose counters the next one begins from (after the pass's barrier)
+    int cap = q->tf_on && pg->tf_any;
+    if (cap && !g_vk.xfb) { VKR_RED_ONCE("transform feedback without VK_EXT_transform_feedback on this device: draws are not captured"); cap = 0; }
+    if (R.xfb_active && pipe != R.pipe) { pass_end_raw(); pass_begin(); }
     if (pipe != R.pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); R.pipe = pipe; }
+    if (pg->sh[1] && pg->sh[1]->push_size) vkCmdPushConstants(cb, pg->layout, VK_SHADER_STAGE_FRAGMENT_BIT, DMSH_VK_PUSH_ALPHA_REF, sizeof q->alpha_ref, &q->alpha_ref);
+    if (cap && !R.xfb_active) xfb_begin(cb, pg);
     // descriptor sets
     for (int st = 0; st < VKR_STAGES; st++) {
         if (!pg->sh[st]) continue;
@@ -698,6 +872,13 @@ static void draw(const draw_args *a) {
     }
     uint32_t inst = a->instances ? a->instances : 1;
     occ_begin(cb);
+    if (a->ind && !a->indexed && !a->cnt && q->tf_last_ctl && a->ind == q->tf_last_ctl + 16) {   // DrawTransformFeedback: as many vertices as the capture wrote to buffer 0
+        void *cbuf; uint64_t co;
+        if (!g_vk.xfb_draw) { VKR_RED_ONCE("DrawTransformFeedback without transformFeedbackDraw: skipped"); return; }
+        if (!q->tf_last_stride || !mtl_addr(q->tf_last_ctl, 4, &cbuf, &co) || (co & 3)) { VKR_RED_ONCE("DrawTransformFeedback: no capture of known stride, or its control buffer is in no memory pool: skipped"); return; }
+        vkCmdDrawIndirectByteCountEXT(cb, inst, a->base_instance, (VkBuffer)cbuf, co, 0, q->tf_last_stride);
+        return;
+    }
     if (a->ind) {
         void *ib; uint64_t io;
         if (special) { VKR_RED_ONCE("indirect draws of quads and line loops are not replayed yet"); return; }
@@ -945,8 +1126,8 @@ static void bind_buf(uint32_t op, const void *a) {
 }
 
 // ---------- compute ----------
-// DispatchCompute / DispatchComputeIndirect with the bound compute program, outside any render pass. Later commands see its writes through the conservative barrier
-// (R.need_barrier), as after a transfer
+// DispatchCompute / DispatchComputeIndirect with the bound compute program, outside any render pass. Later commands see its shader writes through a barrier from the compute
+// stage (need_barrier 2), unless something else wrote since (then the full one)
 static void dispatch(const p_dispatch *d) {
     qstate *q = cur();
     if (!q->cprog) { VKR_RED_ONCE("a dispatch with no compute program bound: skipped"); return; }
@@ -976,7 +1157,7 @@ static void dispatch(const p_dispatch *d) {
         if (!mtl_addr(d->ind, 12, &ib, &io) || (io & 3)) { VKR_RED_ONCE("an indirect dispatch's group counts at %#llx are in no memory pool (or not 4-byte aligned): skipped", (unsigned long long)d->ind); return; }
         vkCmdDispatchIndirect(cb, (VkBuffer)ib, io);
     } else vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
-    R.need_barrier = 1;
+    if (!R.need_barrier) R.need_barrier = 2;
 }
 
 // ---------- indirect-count multi-draws ----------
@@ -1005,6 +1186,44 @@ static int mdi_join(const uint8_t **pp, op_hdr *hh, draw_args *da) {
     return 1;
 }
 
+// ---------- DrawTexture ----------
+// nvnCommandBufferDrawTexture: the source region of a texture (texels) drawn into the destination region of each bound colour target (pixels in the targets' own rows, either
+// window origin), as nvn_mtl.m draw_tex does: outside the pass, per target, with the handle's sampler's filter and no blending. Here a blit, which covers the whole destination
+// rectangle: a scissor that cuts it or a partial channel mask is not applied (a red line), nor are integer, depth or multisampled targets drawn
+static void draw_tex(const p_draw_tex *c) {
+    qstate *q = cur();
+    if (q->rc_skip) return;
+    int x0 = (int)lroundf(c->d.x0), y0 = (int)lroundf(c->d.y0), x1 = (int)lroundf(c->d.x1), y1 = (int)lroundf(c->d.y1);
+    if (x0 == x1 || y0 == y1) return;
+    vkr_reg_tex rt; int tid = (int)(c->h & 0xfffff), sid = (int)(c->h >> 20 & 0xfff);
+    vkr_tex *s = vkr_reg_tex_get(q->tex_base + tid, &rt) ? vkr_tex_get(&rt.copy) : NULL;
+    if (!s || s->t.d.target != NVN_TEXTURE_TARGET_2D || vkr_fmt_is_depth(s->fmt) || fmt_int(s->fmt) || s->t.d.samples > 1) {
+        VKR_RED_ONCE("DrawTexture: texture handle %#llx has no 2D float / unorm texture: not drawn", (unsigned long long)c->h); return;
+    }
+    if (q->color.blend_en) VKR_RED_ONCE("DrawTexture with blending on (targets %#x): drawn without it", (unsigned)q->color.blend_en);
+    int xs0 = (int)lroundf(c->s.x0), ys0 = (int)lroundf(c->s.y0), xs1 = (int)lroundf(c->s.x1), ys1 = (int)lroundf(c->s.y1);
+    VkFilter filt = vkr_sampler_linear(q->samp_base + sid) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    VkCommandBuffer cb = transfer_begin();
+    uint32_t level = rt.has_view ? view_level(&rt.view, 1) : 0;
+    vkr_tex_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    for (int k = 0; k < q->rt_n; k++) {
+        if (!q->has_col[k]) continue;
+        uint32_t wm = q->chmask.mask >> (4 * k) & 0xf; if (!wm) continue;
+        vkr_tex *d = vkr_tex_get(&q->col[k]);
+        if (!d || d == s || fmt_int(d->fmt) || d->t.d.samples > 1) { VKR_RED_ONCE("DrawTexture: target %d not drawn (integer, multisampled, or the source itself)", k); continue; }
+        if (wm != 0xf) VKR_RED_ONCE("DrawTexture with channel mask %#x: every channel is written", wm);
+        int full; uint32_t W, H; rt_size(&W, &H); VkRect2D sc = clear_rect(W, H, &full);
+        int lx = x0 < x1 ? x0 : x1, hx = x0 < x1 ? x1 : x0, ly = y0 < y1 ? y0 : y1, hy = y0 < y1 ? y1 : y0;
+        if (lx < sc.offset.x || ly < sc.offset.y || hx > sc.offset.x + (int)sc.extent.width || hy > sc.offset.y + (int)sc.extent.height) VKR_RED_ONCE("DrawTexture past the scissor: not cut by it");
+        uint32_t dl = view_level(&q->cview[k], q->has_cview[k]), dl0 = q->has_cview[k] && q->cview[k].set_layers ? q->cview[k].min_layer : 0;
+        vkr_tex_use(cb, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1}, {{xs0, ys0, 0}, {xs1, ys1, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, dl, dl0, 1}, {{x0, y0, 0}, {x1, y1, 1}}};
+        vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, filt);
+        d->gpu_written = 1;
+    }
+    transfer_end();
+}
+
 // ---------- the record walk ----------
 static void exec_nodev(const uint8_t *p);
 void mtl_exec(const uint8_t *p) {
@@ -1022,7 +1241,8 @@ void mtl_exec(const uint8_t *p) {
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
                 vkr_sub_post_event(val, m, v); break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
-                if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occ_end(); cur()->occ_on = 1; rc_note(ad, 0, 0); vkr_sub_post_query(VKR_Q_REPORT, VK_NULL_HANDLE, 0, ad); }
+                int c = counter_kind((uint32_t)t);
+                if (c >= 0) { seg_end(qp_of(c)); cur()->ctr_on[c] = 1; rc_note(ad, 0, 0); vkr_sub_post_query(VKR_Q_REPORT, cur()->ctr, c, VK_NULL_HANDLE, 0, ad); }
                 else { rc_note(ad, t == NVN_COUNTER_TYPE_TIMESTAMP || t == 0x10 ? 1 : -1, 0); mtl_sub_counter(ad, (uint32_t)t); }
                 break; }
             case OP_REPORT_VALUE: { const p_report_value *rv = a; rc_note(rv->addr, 1, rv->value); mtl_sub_report_value(rv->addr, rv->value); break; }
@@ -1043,9 +1263,9 @@ void mtl_exec(const uint8_t *p) {
             case OP_CLEAR_DS: clear_ds(a); break;
             case OP_VIEWPORTS: { const p_viewports *b = a;
                 if (b->origin) q->origin_ll = b->origin == 1; else q->origin_ll = q->q_origin_ll;
-                if (b->first == 0 && b->n >= 1) memcpy(q->vp, b->v[0], 16);
-                if (b->first + b->n > 1) VKR_RED_ONCE("viewports past the first are not replayed (multiViewport is not used yet)");
-                R.dirty |= D_VP | D_RAST; break; }
+                for (int i = 0; i < b->n && b->first + i < 16; i++) if (b->first + i >= 0) memcpy(q->vp[b->first + i], b->v[i], 16);
+                if (b->first + b->n > q->nvp) q->nvp = b->first + b->n > 16 ? 16 : b->first + b->n;
+                R.dirty |= D_VP | D_SC | D_RAST; break; }
             case OP_SCISSOR: q->sc = *(const p_scissor *)a; R.dirty |= D_SC; break;
             case OP_DEPTH_RANGE: { const p_depth_range *b = a; q->dr[0] = b->n; q->dr[1] = b->f; R.dirty |= D_VP; break; }
             case OP_DEPTH_CLAMP: q->depth_clamp = ((const p_depth_clamp *)a)->on; if (q->depth_clamp && !g_vk.depth_clamp) VKR_RED_ONCE("depth clamp without the depthClamp feature"); break;
@@ -1086,6 +1306,20 @@ void mtl_exec(const uint8_t *p) {
                 if (m->max <= 0 || m->stride <= 0 || m->stride > 0xffffffffll) break;
                 draw_args da = {m->prim, m->itype >= 0, m->itype >= 0 ? m->itype : 0, 0, 0, 1, 0, 0, m->ibuf, m->ind, m->cnt, (uint32_t)m->max, (uint32_t)m->stride};
                 draw(&da); break; }
+            case OP_ALPHA_REF: q->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
+            case OP_PUSH_CONST: { const p_push_const *b = a; int g = b->compute != 0;
+                if ((size_t)b->offset + b->size > sizeof q->push[0]) { VKR_RED_ONCE("push constants at %u + %u past the group's %zu bytes", b->offset, b->size, sizeof q->push[0]); break; }
+                memcpy(q->push[g] + b->offset, b->data, b->size); R.push_ok[g] = 0; break; }
+            case OP_PATCH_SIZE: q->patch_n = ((const p_patch_size *)a)->n; break;
+            case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a;
+                for (int i = 0; i < b->n && b->first + i < 16; i++) if (b->first + i >= 0) memcpy(q->vp_sw[b->first + i], b->sw[i], 4);
+                R.dirty |= D_VP; break; }
+            case OP_TF_BIND: { const p_tf_bind *b = a;
+                if (b->index < 0 || b->index > 3) break;
+                if (R.xfb_active) pass_end_raw();   // buffers are bound outside a capture
+                q->tf_buf[b->index] = (range_t){b->addr, b->size}; break; }
+            case OP_TF_STATE: tf_state(a); break;
+            case OP_DRAW_TEX: draw_tex(a); break;
             case OP_WAIT_EVENT: case OP_WAIT_SYNC: VKR_RED_ONCE("op %u reached the replay: the queue (nvn_queue.inc) handles waits before replay", h.op); break;
             default:
                 if (h.op < OP_COUNT_ && vkr_op_status[h.op] == VKR_OP_TODO) VKR_LOG("[RED] [vk] op %u is not replayed on Vulkan yet (VULKAN.md)", h.op);
@@ -1126,7 +1360,12 @@ void mtl_queue_activate(uint64_t serial) {
     S = q;
 }
 void mtl_queue_forget(uint64_t serial) {
-    for (qstate **p = &g_queues; *p; p = &(*p)->next) if ((*p)->serial == serial) { qstate *q = *p; *p = q->next; if (S == q) S = NULL; free(q); return; }
+    for (qstate **p = &g_queues; *p; p = &(*p)->next) if ((*p)->serial == serial) {
+        qstate *q = *p; *p = q->next;
+        if (S == q) { if (R.open) vkr_exec_end_pass(); S = NULL; }
+        vkr_defer_free(q->ctr);   // after every submission in flight, which may still report the queue's counters
+        free(q); return;
+    }
 }
 void mtl_set_origin_lower_left(int on) { g_dev_origin_ll = on != 0; }
 void mtl_set_queue_origin_lower_left(int on) { qstate *q = cur(); q->q_origin_ll = on != 0; }

@@ -1,7 +1,8 @@
 // Graphics pipelines. Vulkan 1.3's dynamic state (core since the extended dynamic state extensions) keeps out of the key what NVN changes most between draws: viewports and scissors
 // with their counts, cull mode, front face, the topology within its class, every depth and stencil test setting, depth bias, primitive restart, rasterizer discard, blend constants,
 // line width and vertex strides. The key holds the rest: the program, the attachments' formats and sample count, the vertex attribute layout, per-target blend and write mask,
-// polygon mode, depth clamp, logic op and the depth mode (negativeOneToOne, or the shaders' GL depth constant on a device without VK_EXT_depth_clip_control).
+// polygon mode, depth clamp, logic op, the depth mode (negativeOneToOne, or the shaders' GL depth constant on a device without VK_EXT_depth_clip_control), the alpha test's
+// function (the pixel shader's DMSH_VK_SPEC_ALPHA_FUNC; its reference is a push constant) and a patch's control points (tessellation).
 #include "vkr.h"
 #include "../nvn/dmsh_vk_abi.h"
 #include <stdlib.h>
@@ -113,14 +114,17 @@ VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *prog) {
     pipe_node **b = &g_pipes[h % 1024];
     for (pipe_node *n = *b; n; n = n->next) if (!memcmp(&n->k, k, sizeof *k)) return n->p;
     VkPipelineShaderStageCreateInfo st[VKR_STAGES]; uint32_t nst = 0;
-    VkBool32 depth_gl = VK_TRUE;
-    VkSpecializationMapEntry me = {DMSH_VK_SPEC_DEPTH_GL, 0, sizeof(VkBool32)};
-    VkSpecializationInfo spec = {1, &me, sizeof depth_gl, &depth_gl};
+    VkBool32 depth_gl = VK_TRUE; uint32_t alpha_func = k->alpha_func;
+    VkSpecializationMapEntry me = {DMSH_VK_SPEC_DEPTH_GL, 0, sizeof(VkBool32)}, ma = {DMSH_VK_SPEC_ALPHA_FUNC, 0, sizeof(uint32_t)};
+    VkSpecializationInfo spec = {1, &me, sizeof depth_gl, &depth_gl}, aspec = {1, &ma, sizeof alpha_func, &alpha_func};
+    int last = prog->sh[2] ? 2 : prog->sh[4] ? 4 : 0;   // the last stage before the rasterizer: geometry, else domain, else vertex
     for (int s = 0; s < VKR_STAGES; s++) {
         vkr_shader *sh = prog->sh[s]; if (!sh) continue;
-        // the GL depth rewrite goes to the last stage before the rasterizer (geometry when there is one, else vertex: tessellation is not replayed yet)
-        int want_spec = k->depth_gl && !k->depth_dcc && s == (prog->sh[2] ? 2 : 0) && sh->depth_spec;
-        st[nst++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, sh->vk_stage, sh->mod, "main", want_spec ? &spec : NULL};
+        // the GL depth rewrite goes to the last stage before the rasterizer; the alpha test's function to the pixel shader (its default, 8, is "always")
+        int want_spec = k->depth_gl && !k->depth_dcc && s == last && sh->depth_spec;
+        const VkSpecializationInfo *si = want_spec ? &spec : s == 1 && sh->alpha_spec && k->alpha_func != 8 ? &aspec : NULL;
+        if (s == 1 && !sh->alpha_spec && k->alpha_func != 8) VKR_RED_ONCE("shader %s: no alpha test in the module (an older Vulkan output): the alpha test is not applied", sh->key);
+        st[nst++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, sh->vk_stage, s == 4 && prog->ds_mod ? prog->ds_mod : sh->mod, "main", si};
     }
     VkVertexInputBindingDescription vb[16]; uint32_t nvb = 0;
     for (uint32_t i = 0; i < 16; i++) if (k->vbind_mask >> i & 1) {
@@ -146,7 +150,11 @@ VkPipeline vkr_pipe_get(const vkr_pipe_key *k, vkr_prog *prog) {
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, k->logic_en && g_vk.logic_op, (VkLogicOp)k->logic_op, k->ncolor, cba, {0, 0, 0, 0}};
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, sizeof k_dyn / sizeof *k_dyn, k_dyn};
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, k->ncolor, k->color, k->depth, k->stencil};
-    VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st, &vi, &ia, NULL, &vp, &rs, &ms, &ds, &cb, &dy, prog->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    // tessellation: the patch's control points (SetPatchSize) and GL's lower-left domain origin, which the windings of NVN's control sections are written for
+    VkPipelineTessellationDomainOriginStateCreateInfo dor = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO, NULL, VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT};
+    VkPipelineTessellationStateCreateInfo ts = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, &dor, 0, k->patch_cp ? k->patch_cp : 1};
+    int tess = prog->sh[3] && prog->sh[4];
+    VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st, &vi, &ia, tess ? &ts : NULL, &vp, &rs, &ms, &ds, &cb, &dy, prog->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
     VkPipeline p = VK_NULL_HANDLE;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, cache_get(), 1, &ci, NULL, &p);
     if (!r) atomic_fetch_add(&g_cache_new, 1);

@@ -161,11 +161,14 @@ static void upload(VkCommandBuffer cb, vkr_tex *x) {
     x->cpu_dirty = 0;
     if (!x->t.mem) return;
     if (e && e->upload && x->fmt == e->tex) { VKR_LOG("[RED] [vk] texture format %s: %s, not written; texture %llu left undefined", e->name, e->note, (unsigned long long)x->serial); return; }
-    if (x->fmt != (e ? e->tex : 0) && x->fmt != (e ? e->alt : 0)) return;
+    VkFormat bct = g_vk.bc_off ? vkr_bc_target(d->format) : VK_FORMAT_UNDEFINED;
+    int bcdec = bct && x->fmt == bct;   // BC blocks decoded on the CPU into texels (vkr_bc.c)
+    if (!bcdec && x->fmt != (e ? e->tex : 0) && x->fmt != (e ? e->alt : 0)) return;
     if (d->samples > 1) { VKR_RED_ONCE("multisampled textures are not uploaded from storage"); return; }
     if (vkr_fmt_is_depth(x->fmt) && x->fmt != e->tex) { VKR_RED_ONCE("depth format %s on its alternative: stored depth is not converted on upload", e->name); return; }
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     if (!bpb) return;
+    int tpb = bct == VK_FORMAT_R8_UNORM || bct == VK_FORMAT_R8_SNORM ? 1 : bct == VK_FORMAT_R8G8_UNORM || bct == VK_FORMAT_R8G8_SNORM ? 2 : 4;   // a decoded texel's bytes
     int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     int is3d = d->target == NVN_TEXTURE_TARGET_3D;
     uint32_t layers = x->t.L.layers ? x->t.L.layers : 1, levels = d->levels ? d->levels : 1;
@@ -175,7 +178,7 @@ static void upload(VkCommandBuffer cb, vkr_tex *x) {
     for (uint32_t l = 0; l < levels; l++) {
         uint32_t w = d->width >> l ? d->width >> l : 1, h = d->height >> l ? d->height >> l : 1, z = is3d ? (d->depth >> l ? d->depth >> l : 1) : 1;
         if (d->target == NVN_TEXTURE_TARGET_1D || d->target == NVN_TEXTURE_TARGET_1D_ARRAY) h = 1;
-        total += (VkDeviceSize)((w + bw - 1) / bw) * bpb * ((h + bh - 1) / bh) * z * (is3d ? 1 : layers);
+        total += (VkDeviceSize)((w + bw - 1) / bw) * (bcdec ? (size_t)tpb * 16 : (size_t)bpb) * ((h + bh - 1) / bh) * z * (is3d ? 1 : layers);
     }
     VkBuffer sb; VkDeviceSize so; void *map;
     if (!vkr_scratch(total, 16, &sb, &so, &map)) { VKR_RED_ONCE("no staging memory for a texture upload (%llu bytes)", (unsigned long long)total); return; }
@@ -186,17 +189,27 @@ static void upload(VkCommandBuffer cb, vkr_tex *x) {
         if (d->target == NVN_TEXTURE_TARGET_1D || d->target == NVN_TEXTURE_TARGET_1D_ARRAY) h = 1;
         size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
         for (uint32_t layer = 0; layer < (is3d ? 1 : layers); layer++) {
-            uint8_t *dst = (uint8_t *)map + at;
+            uint8_t *dst = (uint8_t *)map + at, *blocks = NULL;
             int bad = 0;
+            if (bcdec) { blocks = malloc(pitch * rows * z); if (!blocks) continue; dst = blocks; }
             if (linear) {   // one level of rows of the texture's stride (tex_linear_row)
                 size_t srow = tex_linear_row(&x->t);
                 for (size_t y = 0; y < rows; y++) memcpy(dst + y * pitch, x->t.mem + y * srow, pitch);
             } else bad = nvn_deswizzle(d, l, layer, x->t.mem, dst, pitch) != 0;
-            if (bad) { VKR_LOG("[RED] [vk] texture %llu (format %#x target %d): level %u layer %u cannot be deswizzled", (unsigned long long)x->serial, d->format, d->target, l, layer); continue; }
+            if (bad) { free(blocks); VKR_LOG("[RED] [vk] texture %llu (format %#x target %d): level %u layer %u cannot be deswizzled", (unsigned long long)x->serial, d->format, d->target, l, layer); continue; }
+            size_t upitch = pitch;
+            if (bcdec) {   // each 4x4 block into its texels: rows of whole blocks, 4 * blocks wide
+                size_t nbx = pitch / bpb; upitch = nbx * 4 * tpb; uint8_t px[64];
+                for (size_t zz = 0; zz < z; zz++) for (size_t by = 0; by < rows; by++) for (size_t bx = 0; bx < nbx; bx++) {
+                    vkr_bc_decode(d->format, blocks + zz * pitch * rows + by * pitch + bx * bpb, px);
+                    for (int ty = 0; ty < 4; ty++) memcpy((uint8_t *)map + at + zz * upitch * rows * 4 + (by * 4 + ty) * upitch + bx * 4 * tpb, px + ty * 4 * tpb, 4 * (size_t)tpb);
+                }
+                free(blocks);
+            }
             VkImageAspectFlags asp = x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT && !(x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
             if (x->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) VKR_RED_ONCE("a depth-stencil texture's stored bytes are uploaded to the depth aspect only (packed depth-stencil storage is not split)");
             rg[nr++] = (VkBufferImageCopy){so + at, (uint32_t)((pitch / bpb) * bw), (uint32_t)(rows * bh), {asp, l, is3d ? 0 : layer, 1}, {0, 0, 0}, {w, h, z}};
-            at += pitch * rows * z;
+            at += (bcdec ? upitch * 4 : pitch) * rows * z;
         }
     }
     if (nr) {
@@ -211,6 +224,34 @@ void vkr_tex_use(VkCommandBuffer cb, vkr_tex *x, VkImageLayout layout) {
     if (x->cpu_dirty) upload(cb, x);
     if (x->layout != layout) { vkr_image_barrier(cb, x->img, x->aspect, x->layout, layout); x->layout = layout; }
     vkr_sub_hold_tex(x);
+}
+
+// ---------- buffer textures (NVN_TEXTURE_TARGET_BUFFER): texel buffer views over their storage, by serial ----------
+typedef struct bview { uint64_t serial; int storage; uint64_t addr, size; int fmt; VkBufferView v; struct bview *next; } bview;
+static bview *g_bviews;
+VkBufferView vkr_tex_buffer_view(const tex_t *t, int storage) {
+    if (!t || t->d.target != NVN_TEXTURE_TARGET_BUFFER || !t->mem) return VK_NULL_HANDLE;
+    int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    uint64_t addr = (uint64_t)(uintptr_t)t->mem, size = (uint64_t)t->d.width * (uint64_t)(bpb > 0 ? bpb : 0);
+    pthread_mutex_lock(&g_tex_mu);
+    for (bview *b = g_bviews; b; b = b->next)
+        if (b->serial == t->serial && b->storage == storage && b->addr == addr && b->size == size && b->fmt == t->d.format) { pthread_mutex_unlock(&g_tex_mu); return b->v; }
+    pthread_mutex_unlock(&g_tex_mu);
+    const vkr_format *e = vkr_fmt(t->d.format);
+    VkFormatProperties fp = {0}; if (e && e->tex) vkGetPhysicalDeviceFormatProperties(g_vk.phys, e->tex, &fp);
+    VkFormatFeatureFlags need = storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+    if (!e || !e->tex || e->upload || !(fp.bufferFeatures & need) || !size) { VKR_RED_ONCE("buffer texture of format %#x (%s): the device has no %s texel buffer of it", t->d.format, e ? e->name : "?", storage ? "storage" : "uniform"); return VK_NULL_HANDLE; }
+    void *buf; uint64_t off;
+    if (!mtl_addr(addr, size, &buf, &off)) { VKR_RED_ONCE("a buffer texture at %#llx is in no memory pool", (unsigned long long)addr); return VK_NULL_HANDLE; }
+    VkDeviceSize al = g_vk.props.limits.minTexelBufferOffsetAlignment ? g_vk.props.limits.minTexelBufferOffsetAlignment : 1;
+    if (off % al) { VKR_RED_ONCE("a buffer texture at %#llx is not aligned to the device's %llu bytes (its element offset is not given to the shader): not bound", (unsigned long long)addr, (unsigned long long)al); return VK_NULL_HANDLE; }
+    uint64_t maxb = (uint64_t)g_vk.props.limits.maxTexelBufferElements * (uint64_t)bpb;
+    VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, (VkBuffer)buf, e->tex, off, size < maxb ? size : maxb};
+    VkBufferView v;
+    if (vkCreateBufferView(g_vk.dev, &ci, NULL, &v)) { VKR_RED_ONCE("vkCreateBufferView failed (format %s)", e->name); return VK_NULL_HANDLE; }
+    bview *b = calloc(1, sizeof *b); *b = (bview){t->serial, storage, addr, size, t->d.format, v, NULL};
+    pthread_mutex_lock(&g_tex_mu); b->next = g_bviews; g_bviews = b; pthread_mutex_unlock(&g_tex_mu);
+    return v;   // kept for the process, as the pool's buffer is (a buffer texture's storage moves rarely)
 }
 
 // ---------- views ----------
@@ -346,6 +387,7 @@ void mtl_reg_samp(int id, const samp_par *p) {
 // samplers by content: a slot keeps the handle of its parameters; equal parameters share one VkSampler
 typedef struct samp_cache { samp_par p; VkSampler s; struct samp_cache *next; } samp_cache;
 static samp_cache *g_samps;
+static uint32_t g_cbc_used;   // samplers made with a custom border color (maxCustomBorderColorSamplers)
 static VkSamplerAddressMode wrap(int w) {
     switch (w) {
         case NVN_WRAP_MODE_REPEAT: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -373,16 +415,28 @@ static VkSampler sampler_of(const samp_par *p) {
     ci.compareEnable = p->cmp_mode != 0; ci.compareOp = (VkCompareOp)(p->cmp_func >= 1 && p->cmp_func <= 8 ? p->cmp_func - 1 : VK_COMPARE_OP_LESS);
     ci.minLod = p->lod_min; ci.maxLod = p->lod_max;
     if (mf == NVN_MIN_FILTER_NEAREST || mf == NVN_MIN_FILTER_LINEAR) { ci.minLod = 0; ci.maxLod = 0.25f; }   // no mip filtering: the base level only (the Vulkan spec's GL equivalent)
-    if (p->reduction) VKR_RED_ONCE("sampler reduction mode %d (min / max filtering) is not replayed", p->reduction);
-    // border: the standard colors cover black and white; others need VK_EXT_custom_border_color (not used yet)
+    VkSamplerReductionModeCreateInfo red = {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, NULL, (VkSamplerReductionMode)p->reduction};   // NVN's MIN / MAX are Vulkan's values
+    if (p->reduction == NVN_SAMPLER_REDUCTION_MIN || p->reduction == NVN_SAMPLER_REDUCTION_MAX) {
+        if (g_vk.minmax) { red.pNext = ci.pNext; ci.pNext = &red; }
+        else VKR_RED_ONCE("sampler reduction mode %d (min / max filtering) without samplerFilterMinmax: averaged", p->reduction);
+    } else if (p->reduction) VKR_RED_ONCE("sampler reduction mode %d is not one of NVN's three: averaged", p->reduction);
+    // border: the standard colors cover transparent black, opaque black and opaque white; another needs VK_EXT_custom_border_color without a format (the sampler does not
+    // know the texture's), as many custom samplers as the device allows
     const float *b = p->border;
     ci.borderColor = b[3] == 0.f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : (b[0] >= 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+    VkSamplerCustomBorderColorCreateInfoEXT cb = {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+    int custom = 0;
     if (ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
         int std = (b[0] == b[1] && b[1] == b[2] && (b[0] == 0.f || b[0] == 1.f) && (b[3] == 0.f || b[3] == 1.f) && !(b[3] == 0.f && b[0] != 0.f));
-        if (!std) VKR_RED_ONCE("sampler border color (%g, %g, %g, %g) is taken as the nearest of Vulkan's three", b[0], b[1], b[2], b[3]);
+        if (!std && g_vk.cbc && g_vk.cbc_nofmt && g_cbc_used < g_vk.cbc_max) {
+            memcpy(cb.customBorderColor.float32, b, 16); cb.format = VK_FORMAT_UNDEFINED; cb.pNext = ci.pNext; ci.pNext = &cb;
+            ci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT; custom = 1;
+        } else if (!std) VKR_RED_ONCE("sampler border color (%g, %g, %g, %g) is taken as the nearest of Vulkan's three (%s)", b[0], b[1], b[2], b[3],
+                                   !g_vk.cbc || !g_vk.cbc_nofmt ? "no VK_EXT_custom_border_color without a format" : "the device's custom border color samplers are used up");
     }
     VkSampler s = VK_NULL_HANDLE;
     if (vkCreateSampler(g_vk.dev, &ci, NULL, &s)) { VKR_RED_ONCE("vkCreateSampler failed"); return VK_NULL_HANDLE; }
+    g_cbc_used += (uint32_t)custom;
     samp_cache *c = calloc(1, sizeof *c); c->p = *p; c->s = s; c->next = g_samps; g_samps = c;
     return s;
 }
@@ -392,6 +446,12 @@ VkSampler vkr_sampler_at(int slot) {
     if (slot >= 0 && slot < g_nrsamp && g_rsamp[slot].live) { if (!g_rsamp[slot].s) g_rsamp[slot].s = sampler_of(&g_rsamp[slot].p); s = g_rsamp[slot].s; }
     pthread_mutex_unlock(&g_reg_mu);
     return s;
+}
+int vkr_sampler_linear(int slot) {
+    pthread_mutex_lock(&g_reg_mu);
+    int lin = slot >= 0 && slot < g_nrsamp && g_rsamp[slot].live && g_rsamp[slot].p.magf == NVN_MAG_FILTER_LINEAR;
+    pthread_mutex_unlock(&g_reg_mu);
+    return lin;
 }
 VkSampler vkr_default_sampler(void) {
     samp_par p = {0}; p.minf = NVN_MIN_FILTER_NEAREST; p.magf = NVN_MAG_FILTER_NEAREST; p.ws = p.wt = p.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE; p.lod_max = 1000.f; p.aniso = 1.f;
@@ -427,3 +487,4 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     }
     free(lin);
 }
+int vkr_test_bc_decoded(void) { return vkr_init() && g_vk.bc_off; }   // tests: BC textures are decoded on the CPU (vkr_bc.c)
