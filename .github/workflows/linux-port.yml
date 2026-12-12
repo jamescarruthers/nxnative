@@ -110,6 +110,8 @@ jobs:
     timeout-minutes: 45
     env:
       NDK_PACKAGE: 27.2.12479018   # r27c
+      GRADLE_VERSION: 8.14.3
+      GRADLE_SHA256: bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +125,15 @@ jobs:
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_PACKAGE" "platforms;android-35" "build-tools;35.0.0" > /dev/null
           test -f "$ANDROID_HOME/ndk/$NDK_PACKAGE/source.properties"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_PACKAGE" >> "$GITHUB_ENV"
-          gradle --version | sed -n '1,4p'; java -version 2>&1 | head -1
+          java -version 2>&1 | head -1
+      - name: Install the Gradle the app is built with
+        run: |
+          # The runner's own Gradle is newer than the Android Gradle Plugin 8.13.2 supports (9.6 removed an internal API it uses), so the job brings the tested one
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+          echo "$GRADLE_SHA256  $RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-$GRADLE_VERSION/bin/gradle" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/gradle-$GRADLE_VERSION/bin/gradle" --version | sed -n '1,4p'
       - name: Install the Python packages the tools import
         run: python -m pip install lz4 "capstone>=5,<6" fonttools
       - name: Build the APK and run Android lint

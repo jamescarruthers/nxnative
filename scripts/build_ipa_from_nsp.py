@@ -4121,7 +4121,7 @@ def android_tools(env):
         missing.append(f'the Android SDK with platform 35 (none under {sdk}: set ANDROID_HOME; sdkmanager "platforms;android-35" "build-tools;35.0.0")')
     elif not any((sdk / 'build-tools').glob('*')): missing.append(f'the Android SDK build-tools (none under {sdk}: sdkmanager "build-tools;35.0.0")')
     if not shutil.which('java', path=path): missing.append('java (a JDK 17 or later) on PATH')
-    if not (env.get('GRADLE') or shutil.which('gradle', path=path)): missing.append('gradle (Gradle 8.13 or later) on PATH, or GRADLE=<its bin/gradle>')
+    if not (env.get('GRADLE') or shutil.which('gradle', path=path)): missing.append('gradle (Gradle 8.13 up to 9.5) on PATH, or GRADLE=<its bin/gradle>')
     missing += [f'{t} on PATH' for t in ('make', 'bash') if not shutil.which(t, path=path)]
     return missing
 

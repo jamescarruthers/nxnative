@@ -58,7 +58,7 @@ scripts/build_apk.sh --game <id> --gfx null             # the host with the null
 scripts/build_apk.sh --game <id> --transport inproc     # stops: needs the host as a shared library (HOST_LIB, Host changes)
 ```
 
-It needs the NDK r27c (`ANDROID_NDK_HOME`), an Android SDK with `platforms;android-35` and build-tools (`ANDROID_HOME`), a JDK 17 or later and Gradle 8.13 or later (no wrapper is checked in). The first build downloads the Android Gradle Plugin from Google's Maven repository and its libraries from Maven Central into `.gradle-home/` beside this file; the debug key is made in `.android-home/` (both git-ignored, kept out of the home folder). A build on another machine has another debug key: uninstall before installing its APK over one from elsewhere.
+It needs the NDK r27c (`ANDROID_NDK_HOME`), an Android SDK with `platforms;android-35` and build-tools (`ANDROID_HOME`), a JDK 17 or later and Gradle 8.13 up to 9.5 (`GRADLE` names another one than the `gradle` on `PATH`; 8.14.3 is the tested one) (no wrapper is checked in). The first build downloads the Android Gradle Plugin from Google's Maven repository and its libraries from Maven Central into `.gradle-home/` beside this file; the debug key is made in `.android-home/` (both git-ignored, kept out of the home folder). A build on another machine has another debug key: uninstall before installing its APK over one from elsewhere.
 
 Both makefiles take the NDK's tools from the build machine's prebuilt folder (`linux-x86_64`, or `darwin-x86_64` on a Mac; `NDK_HOST` / `HOSTTAG` override it) and `Makefile.linux` takes the NDK's own `llvm-ar` for `TARGET=android`, so the APK should build on a Mac too; that has not been tried (no Mac here).
 

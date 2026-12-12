@@ -11,7 +11,7 @@
 #   NDK      ANDROID_NDK_HOME, else /opt/ndk/android-ndk-r27c (r27c is what the host is built with)
 #   SDK      ANDROID_HOME (or ANDROID_SDK_ROOT), else /opt/android-sdk; needs platforms;android-35 and build-tools (sdkmanager "platforms;android-35" "build-tools;35.0.0")
 #   JDK 17+  java on PATH (or JAVA_HOME)
-#   Gradle   GRADLE, else gradle on PATH; 8.13 or later (Android Gradle Plugin 8.13). The plugin comes from Google's Maven repository and its libraries from Maven Central
+#   Gradle   GRADLE, else gradle on PATH; 8.13 up to 9.5 (Android Gradle Plugin 8.13.2 needs 8.13 and uses a Gradle internal API that 9.6 removed; 8.14.3 is the tested one). The plugin comes from Google's Maven repository and its libraries from Maven Central
 # Gradle's own cache and the Android user folder (the debug key) go under dm/android/app/.gradle-home and .android-home (git-ignored), not the home folder, unless
 # GRADLE_USER_HOME / ANDROID_USER_HOME are set. Output: <out>/<title ID>.apk (default dm/android/app/build/out). Exit status non-zero on any failure.
 set -euo pipefail
@@ -53,7 +53,13 @@ export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
 ls "$ANDROID_HOME/build-tools" 2>/dev/null | grep -q . || die "no build-tools under $ANDROID_HOME (sdkmanager \"build-tools;35.0.0\")"
 command -v java >/dev/null || die "no java on PATH (a JDK 17 or later)"
 gradle="${GRADLE:-$(command -v gradle || true)}"
-[ -n "$gradle" ] || die "no gradle on PATH (Gradle 8.13 or later; or GRADLE=<path to bin/gradle>)"
+[ -n "$gradle" ] || die "no gradle on PATH (Gradle 8.13 up to 9.5; or GRADLE=<path to bin/gradle>)"
+# The Android Gradle Plugin 8.13.2 needs Gradle 8.13 and stops at 9.5 (9.6 removed an internal API it uses): say so here, not as a plugin error from deep inside Gradle
+gradle_v="$("$gradle" --version 2>/dev/null | sed -n 's/^Gradle \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -1)"
+[ -n "$gradle_v" ] || die "cannot read the version of $gradle"
+read -r gradle_major gradle_minor <<< "$gradle_v"
+gradle_n=$((gradle_major * 100 + gradle_minor))
+{ [ "$gradle_n" -ge 813 ] && [ "$gradle_n" -le 905 ]; } || die "$gradle is Gradle $gradle_major.$gradle_minor; the app's Android Gradle Plugin 8.13.2 needs Gradle 8.13 up to 9.5 (set GRADLE=<path to bin/gradle> to another one)"
 export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$app/.gradle-home}"
 export ANDROID_USER_HOME="${ANDROID_USER_HOME:-$app/.android-home}"
 
