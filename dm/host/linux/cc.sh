@@ -2,8 +2,8 @@
 # Linux / Android compat (dm/host/linux): the compiler line of the Linux builds. tests/Makefile.linux runs the unit tests' own rules (tests/Makefile) with
 # CLANG set to this script, so every test is built exactly as on the Mac, with these changes:
 #   - the target: aarch64 Linux (glibc) by default; DM_LINUX_CC overrides the compiler (e.g. the NDK's aarch64-linux-android29-clang, which needs no --target)
-#   - the compat layer: -I linux/include (TargetConditionals.h and the Mach / CommonCrypto / dispatch subsets) and -include linux/dm_linux_compat.h, and linux/compat.c
-#     and linux/dispatch.c on links; with clang, -fblocks and linux/blocks.c (the blocks runtime glibc and bionic lack), so dispatch_async(q, ^{ ... }) builds as on Apple
+#   - the compat layer: -I linux/include (TargetConditionals.h and the Mach / CommonCrypto / dispatch / AudioToolbox subsets) and -include linux/dm_linux_compat.h, and
+#     linux/compat.c, linux/dispatch.c and linux/audiotoolbox.c (the AudioUnit: a silent clock, AAudio on Android) on links; with clang, -fblocks and linux/blocks.c (the blocks runtime glibc and bionic lack), so dispatch_async(q, ^{ ... }) builds as on Apple
 #   - Apple-only flags dropped: -framework X, -fobjc-arc, -Wl,-dead_strip, -mmacosx-version-min=
 #   - sanitizers: there is no aarch64 compiler-rt here, so UBSan becomes trap mode (-fsanitize-trap: the check stays, a failure is SIGILL) and ASan / TSan are dropped
 #     (DM_LINUX_KEEP_SAN=1 keeps them, for a toolchain that has the runtimes)
@@ -35,7 +35,7 @@ extra=(-ffixed-x18 -I"$here/include" -include "$here/dm_linux_compat.h")
 case "$(basename "${cc[0]}")" in *gcc*|*g++*) ;; *) extra+=(-fblocks) ;; esac   # GCC has no blocks: the dispatch shim's block forms are then left out
 lib=()
 if [ $link = 1 ]; then
-    lib=("$here/compat.c" "$here/dispatch.c" "$here/blocks.c" -lm -ldl)
-    case "$(basename "${cc[0]}")" in *android*) ;; *) lib+=(-lpthread) ;; esac   # bionic has pthreads in libc and no libpthread
+    lib=("$here/compat.c" "$here/dispatch.c" "$here/blocks.c" "$here/audiotoolbox.c" -lm -ldl)
+    case "$(basename "${cc[0]}")" in *android*) lib+=(-laaudio) ;; *) lib+=(-lpthread) ;; esac   # bionic has pthreads in libc and no libpthread; audiotoolbox.c's AudioUnit is AAudio there
 fi
 exec "${cc[@]}" "${extra[@]}" "${out[@]}" -Wno-format -Wno-unknown-attributes "${lib[@]}"

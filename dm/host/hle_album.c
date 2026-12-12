@@ -7,9 +7,11 @@
 // and Resident Evil 4 / PRAGMATA (Switch 2: 5-arg SaveScreenshot with ImageOrientation).
 // Offline/system-only album features (SaveCurrentScreenshot compositor capture, SaveAndShareScreenshot social upload, ShowAlbumFiles system applet) still return failure.
 #include "hle.h"
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -106,6 +108,7 @@ static uint8_t *album_rotate_rgba(const uint8_t *src, size_t w, size_t h, int or
     return dst;
 }
 
+#ifdef __APPLE__
 static int album_write_png(const char *path, const uint8_t *rgba, size_t w, size_t h) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGDataProviderRef prov = cs ? CGDataProviderCreateWithData(NULL, rgba, w * h * 4, NULL) : NULL;
@@ -125,6 +128,11 @@ static int album_write_png(const char *path, const uint8_t *rgba, size_t w, size
     if (cs) CGColorSpaceRelease(cs);
     return ok;
 }
+#else
+// Linux / Android: the same PNG (8-bit RGB, alpha skipped, sRGB) from zlib's deflate, linux/album_png_linux.c
+int dm_album_png_write(const char *path, const uint8_t *rgba, size_t w, size_t h);
+static int album_write_png(const char *path, const uint8_t *rgba, size_t w, size_t h) { return dm_album_png_write(path, rgba, w, h); }
+#endif
 
 static Result album_errno_result(int err) {
     return (err == ENOSPC || err == EDQUOT) ? ALBUM_RES_FULL : ALBUM_RES_UNKNOWN;
