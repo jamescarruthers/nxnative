@@ -6,6 +6,7 @@
 #   (GAME=<title ID> in the environment works as --game, as for make -C dm/host and build_ipa.sh)
 # The APK is debug-signed by default (the Android SDK's debug key, made on first use in the Android user folder below): installable by sideloading, never for a store. --release
 # builds it unsigned (sign it yourself before installing). It holds no game files: the game folder goes on the phone separately (README.md, "Game files").
+# It packs the licence notices of its native code as assets/THIRD_PARTY_NOTICES.txt (dm/android/app/notices/make_notices.py, run by Gradle; README.md, "Licence notices").
 # Tools, each found as follows (the script stops and says what is missing):
 #   NDK      ANDROID_NDK_HOME, else /opt/ndk/android-ndk-r27c (r27c is what the host is built with)
 #   SDK      ANDROID_HOME (or ANDROID_SDK_ROOT), else /opt/android-sdk; needs platforms;android-35 and build-tools (sdkmanager "platforms;android-35" "build-tools;35.0.0")
@@ -28,7 +29,7 @@ while [ $# -gt 0 ]; do
         --release) variant=release; shift ;;
         --lint) lint=1; shift ;;
         --out) out="${2:?--out needs a folder}"; shift 2 ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) die "unknown argument $1 (--help)" ;;
     esac
 done
@@ -65,7 +66,7 @@ echo "== APK ($variant)"
 task="assemble$(tr a-z A-Z <<< "${variant:0:1}")${variant:1}"
 tasks=("$task"); [ "$lint" = 1 ] && tasks+=("lint$(tr a-z A-Z <<< "${variant:0:1}")${variant:1}")
 "$gradle" -p "$app" --no-daemon --console=plain "${tasks[@]}" \
-    -PdmGame="$game" -PdmLabel="$label" -PdmTransport="$transport" -PdmJniLibs="$jni/jniLibs"
+    -PdmGame="$game" -PdmLabel="$label" -PdmTransport="$transport" -PdmJniLibs="$jni/jniLibs" -PdmPython="$py"
 
 apk_dir="$app/build/outputs/apk/$variant"
 if [ "$variant" = debug ]; then apk="$apk_dir/nxnative-android-debug.apk"; else apk="$apk_dir/nxnative-android-release-unsigned.apk"; fi
@@ -75,6 +76,7 @@ dest="$out/$game.apk"; [ "$variant" = release ] && dest="$out/$game-unsigned.apk
 cp "$apk" "$dest"
 bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
 unzip -l "$dest" | grep -q "lib/arm64-v8a/libdmhost.so" || die "$dest has no lib/arm64-v8a/libdmhost.so"
+unzip -l "$dest" | grep -q "assets/THIRD_PARTY_NOTICES.txt" || die "$dest has no assets/THIRD_PARTY_NOTICES.txt (the licence notices, dm/android/app/notices)"
 if [ "$variant" = debug ]; then
     "$bt/apksigner" verify --print-certs "$dest" | sed -n '1,2p' || die "apksigner does not verify $dest"
     echo "built $dest (debug-signed with $ANDROID_USER_HOME/debug.keystore)"

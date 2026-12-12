@@ -75,13 +75,13 @@ jobs:
         run: make -C dm/host -f Makefile.linux GAME="$GAME" 2>&1 | tee logs/dmhost-linux.log
       - name: Vulkan replay check on lavapipe
         run: make -C dm/gfx/tests -f Makefile.linux GAME="$GAME" check 2>&1 | tee logs/vk-replay.log
-      - name: Port tool tests (rewriter target, Vulkan output, docs, environment switches)
+      - name: Port tool tests (rewriter target, Vulkan output, docs, environment switches, the APK's licence notices)
         run: |
           # XLATE is not set: test_dmsh_spv.py's translator test is skipped (the translator is not built on Linux in CI); its other tests need glslangValidator and spirv-val,
           # installed above, and would skip without them, so check they are here
           command -v glslangValidator && command -v spirv-val
           python dm/tools/run_tool_tests.py --logs logs/python --gha dm/tools/tests/test_rewrite_target.py dm/tools/tests/test_dmsh_spv.py \
-            dm/tools/tests/test_docs.py dm/tools/tests/test_env_switches.py
+            dm/tools/tests/test_docs.py dm/tools/tests/test_env_switches.py dm/tools/tests/test_apk_notices.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

@@ -4,6 +4,8 @@
     <string name="play">Play</string>
     <string name="import_folder">Import a game folder…</string>
     <string name="open_log">Show the last log</string>
+    <string name="licences">Open-source licences</string>
+    <string name="licences_missing">The licence notices are missing from this build (%1$s).</string>
     <string name="quit_title">Quit the game?</string>
     <string name="quit">Quit</string>
     <string name="cancel">Cancel</string>

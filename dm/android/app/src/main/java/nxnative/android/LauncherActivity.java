@@ -24,7 +24,8 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * The first screen: where the game folder is, Play, and "Import a game folder", which copies a folder the player picks (Storage Access Framework) into the app's internal storage.
+ * The first screen: where the game folder is, Play, "Import a game folder", which copies a folder the player picks (Storage Access Framework) into the app's internal storage,
+ * the last log, and the open-source licences (LicencesActivity).
  * A copy and not the folder itself: the host opens its files by path and maps them, which a document URI does not allow (README.md, "Game files").
  */
 public final class LauncherActivity extends Activity {
@@ -50,6 +51,9 @@ public final class LauncherActivity extends Activity {
         importButton = new Button(this);
         importButton.setText(R.string.import_folder);
         importButton.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER));
+        Button licences = new Button(this);
+        licences.setText(R.string.licences);
+        licences.setOnClickListener(v -> startActivity(new Intent(this, LicencesActivity.class)));
         Button showLog = new Button(this);
         showLog.setText(R.string.open_log);
         logView = new TextView(this);
@@ -60,6 +64,7 @@ public final class LauncherActivity extends Activity {
         col.addView(play);
         col.addView(importButton);
         col.addView(showLog);
+        col.addView(licences);
         col.addView(logView);
         col.setGravity(Gravity.TOP);
         ScrollView sv = new ScrollView(this);

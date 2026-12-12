@@ -33,6 +33,12 @@
             </intent-filter>
         </activity>
 
+        <!-- The open-source licences of the native code (assets/THIRD_PARTY_NOTICES.txt) -->
+        <activity
+            android:name=".LicencesActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault" />
+
         <!-- One instance, never recreated on a configuration change: the host keeps running across them and only hears of the window's new size. Landscape is asked for;
              Android 16 ignores it on large screens, where the window may have any shape (the host letterboxes the picture) -->
         <activity

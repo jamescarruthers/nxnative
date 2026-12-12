@@ -36,7 +36,9 @@ Not yet asked by any probe, and needed for `process`: that a program run from th
 |---|---|
 | [`build.gradle`](build.gradle), [`settings.gradle`](settings.gradle) | one module, no libraries (no AndroidX, no Kotlin): Android Gradle Plugin 8.13, compile and target SDK 35, minimum 29, arm64-v8a only. The application ID is `nxnative.android.t<title ID>`, one app per game as on iOS (the host is built for one profile) |
 | [`src/main/AndroidManifest.xml`](src/main/AndroidManifest.xml) | the launcher activity and the game activity (landscape, kept across configuration changes); Vulkan 1.3 required; network permissions for the host's network services |
-| [`LauncherActivity.java`](src/main/java/nxnative/android/LauncherActivity.java) | the game folder's state, Play, "Import a game folder" (Storage Access Framework), the last log |
+| [`LauncherActivity.java`](src/main/java/nxnative/android/LauncherActivity.java) | the game folder's state, Play, "Import a game folder" (Storage Access Framework), the last log, "Open-source licences" |
+| [`LicencesActivity.java`](src/main/java/nxnative/android/LicencesActivity.java) | the licence notices (`assets/THIRD_PARTY_NOTICES.txt`), selectable, in a scrolling view |
+| [`notices/`](notices) | the licence notices: [`notices.tsv`](notices/notices.tsv), the generator [`make_notices.py`](notices/make_notices.py) and the NDK runtime's notices ([Licence notices](#licence-notices)) |
 | [`GameActivity.java`](src/main/java/nxnative/android/GameActivity.java) | the `SurfaceView`, lifecycle, touches, controller events, the host's dialogs |
 | [`PadInput.java`](src/main/java/nxnative/android/PadInput.java) | key codes and axes into the host's buttons and sticks |
 | [`GameFiles.java`](src/main/java/nxnative/android/GameFiles.java) | the game folder, the host's arguments and environment |
@@ -63,6 +65,22 @@ Both makefiles take the NDK's tools from the build machine's prebuilt folder (`l
 The APK's libraries are stripped; the host with its symbols, for a crash's addresses, stays at `dm/host/gen/android/<title ID>/dmhost`.
 
 Installing: `adb install -r build/out/<title ID>.apk` (debug-signed, sideloading only; the repository never signs with a real key).
+
+## Licence notices
+
+The APK packs `assets/THIRD_PARTY_NOTICES.txt`, which the launcher's "Open-source licences" shows. It is written at build time by [`notices/make_notices.py`](notices/make_notices.py), which build.gradle's `dmNotices` task runs for every variant (so `scripts/build_apk.sh` and a plain `gradle assemble` both pack it; Gradle's `dmPython` property or `$PYTHON` names the Python, default `python3`). It lists each component of the native libraries with its version, licence, source path and upstream, then copies its licence files whole from the repository; no licence text is typed into the script or the table. What is in it, and why:
+
+- nxnative's own `LICENSE` (MIT).
+- What `dm/host/Makefile.linux` builds into the Android host from `dm/third_party`: libvpx (with its `PATENTS`), dav1d, Opus, the FDK AAC decoder, mbedTLS (Apache-2.0; upstream has no `NOTICE` file), stb_vorbis, and the Vulkan headers (their `LICENSE.md` and upstream's `LICENSES/` texts).
+- Third-party code outside `dm/third_party` that the Android host compiles: `dm/gfx/nvn/include/nvn.h` (MIT, its own header comment), deko3d's texture layout algorithm in `dm/gfx/nvn/nvn_tex.c` (zlib, `dm/third_party/deko3d/LICENSE`, upstream's file) and MacNativeGames' parts of the same file (MIT). The other MacNativeGames code (`nvn_mtl.m`, `Program.cs`), SPIRV-Cross, Ryujinx, LZHAM and FLIP are Apple-only or build tools and are not in the APK.
+- The NDK's runtime linked into the libraries: bionic's start-up objects (`crtbegin_*.o`, `crtend_*.o`: BSD-2-Clause and Apache-2.0, The Android Open Source Project) in both, and compiler-rt's builtins (`libclang_rt.builtins`: the outline atomics, `__clear_cache`, CPU feature detection, 128-bit division) in `libdmhost.so`, under Apache-2.0 with LLVM Exceptions, whose exception waives the notice conditions for compiled object code (its text is included for information). `notices/ndk_bionic_crt.txt` holds the entries of r27c's `sysroot/NOTICE` whose text is the licence header of `crtbegin.c`, `crtbegin_so.c`, `crtend.S`, `crtend_so.S`, `crtbrand.S`, `crt_pad_segment.S`, `__dso_handle.h`, `__dso_handle_so.h`, `atexit.h` and `pthread_atfork.h` (bionic tag `ndk-r27c`); `notices/ndk_llvm.txt` is the first section of the toolchain's `NOTICE`. With `ANDROID_NDK_HOME` set (`build_apk.sh` sets it) the build checks that the NDK's files still hold both, and fails otherwise. No C++ library and no libunwind is linked (the C++ of `presenter.cpp` and the FDK decoder uses none); zlib, AAudio, the media NDK and the window libraries are the phone's own shared libraries.
+- For the FDK decoder, whose licence asks that the source be offered to whoever receives a binary, the entry says where its complete source is: `dm/third_party/fdk-aac` of the source repository the app was built from, and upstream.
+
+The notices state what the app contains and under which terms; whether a distribution meets those terms is for whoever distributes it.
+
+Before writing, the script checks the table against the build and stops the build on a mismatch: every `dm/third_party` folder that `Makefile.linux` or `native/Makefile` names must be covered by a row, and every licence file and source path a row names must exist. `dm/tools/tests/test_apk_notices.py` runs it without the Android SDK (in CI too) and checks the FDK and Apache-2.0 texts are in the output whole.
+
+**Adding a component:** a library the Android host or `libdmapp.so` links (or code taken from elsewhere into a file they compile) gets a row in `notices/notices.tsv`: the component, version, licence, its licence files (comma-separated, from the repository root; `path#header` takes a source file's first `/* */` comment), where its source is, its upstream, and the `dm/third_party` folders it covers. Put the licence file in the repository first, copied from upstream, never retyped; a dependency in `dm/third_party` keeps it in its own folder. For a new NDK, copy the same entries from its `NOTICE` files into the two `ndk_*.txt` files if the build reports they changed.
 
 ## Game files
 
@@ -104,7 +122,7 @@ What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script. I
 
 ## Unverified
 
-Everything that needs a phone: the transports themselves (fork and exec from the native library folder, the sockets, `AHardwareBuffer_sendHandleToUnixSocket` on a `SOCK_SEQPACKET` socket, a swapchain on an `AImageReader` window, `ASurfaceTransaction` presenting, the release fences), Vulkan, AAudio and `AMediaCodec` in a child process, the phantom process killer, controller mappings on real pads (Nintendo pads through the kernel's `hid-nintendo`: by position assumed), the display's size and refresh rate as the host reads them, and the SAF import of a many-GB folder (no progress bar beyond a count; it copies through internal storage). What was checked here: the APK builds and lint reports no issues; both transports of the JNI library build with `-Werror`; the front end compiles with the host's own flags and the host links with it and the Vulkan replay; the replay itself passes its tests on Mesa's lavapipe, on x86_64 and on arm64 under qemu-user ([VULKAN.md](../../gfx/vkr/VULKAN.md)).
+Everything that needs a phone: the transports themselves (fork and exec from the native library folder, the sockets, `AHardwareBuffer_sendHandleToUnixSocket` on a `SOCK_SEQPACKET` socket, a swapchain on an `AImageReader` window, `ASurfaceTransaction` presenting, the release fences), Vulkan, AAudio and `AMediaCodec` in a child process, the phantom process killer, controller mappings on real pads (Nintendo pads through the kernel's `hid-nintendo`: by position assumed), the display's size and refresh rate as the host reads them, and the SAF import of a many-GB folder (no progress bar beyond a count; it copies through internal storage). What was checked here: the APK builds and lint reports no issues; it packs the licence notices; both transports of the JNI library build with `-Werror`; the front end compiles with the host's own flags and the host links with it and the Vulkan replay; the replay itself passes its tests on Mesa's lavapipe, on x86_64 and on arm64 under qemu-user ([VULKAN.md](../../gfx/vkr/VULKAN.md)).
 
 ## Open
 

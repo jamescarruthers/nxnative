@@ -4,6 +4,10 @@
 //   dmTransport  process (default) or inproc: README.md, "Process model". process packs the host executable as lib/arm64-v8a/libdmhost.so and needs it extracted on install
 //   dmJniLibs    the folder of staged native libraries (default build/native/jniLibs, native/Makefile's)
 //   dmVersionCode, dmVersionName
+//   dmPython     the Python that writes the licence notices (default $PYTHON, else python3): notices/make_notices.py, packed as assets/THIRD_PARTY_NOTICES.txt (README.md, "Licence notices")
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
 plugins {
     id 'com.android.application' version '8.13.2'
 }
@@ -59,4 +63,35 @@ android {
         checkReleaseBuilds false
         disable 'GradleDependency', 'OldTargetApi', 'ExpiredTargetSdkVersion', 'MissingApplicationIcon'
     }
+}
+
+// The licence notices: notices/make_notices.py checks notices.tsv against the Android build's makefiles (and, with ANDROID_NDK_HOME, the NDK runtime's notices against that NDK)
+// and writes THIRD_PARTY_NOTICES.txt into a generated assets folder of every variant. A failed check fails the build
+abstract class DmNotices extends DefaultTask {
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSources()
+    @Input abstract Property<String> getPython()
+    @Input @Optional abstract Property<String> getNdk()
+    @Internal abstract Property<String> getScript()
+    @OutputDirectory abstract DirectoryProperty getOutputDir()
+    @Inject abstract ExecOperations getExecOps()
+    @TaskAction void run() {
+        def cmd = [python.get(), script.get(), '--out', outputDir.file('THIRD_PARTY_NOTICES.txt').get().asFile.path]
+        if (ndk.isPresent()) cmd += ['--ndk', ndk.get()]
+        execOps.exec { commandLine cmd }
+    }
+}
+def repoDir = file('../../..')
+def noticesTable = file('notices/notices.tsv')
+def noticeTexts = noticesTable.readLines('UTF-8').findAll { it.trim() && !it.startsWith('#') }
+        .collectMany { it.split('\t')[3].split(',').collect { new File(repoDir, it.tokenize('#')[0]) } }
+def dmNotices = tasks.register('dmNotices', DmNotices) {
+    sources.from(fileTree('notices') { exclude '**/__pycache__/**' }, new File(repoDir, 'dm/host/Makefile.linux'), file('native/Makefile'), noticeTexts)
+    python = prop('dmPython', System.getenv('PYTHON') ?: 'python3')
+    script = file('notices/make_notices.py').path
+    def ndkDir = System.getenv('ANDROID_NDK_HOME')
+    if (ndkDir) ndk = ndkDir
+    outputDir = layout.buildDirectory.dir('generated/dm_notices')
+}
+androidComponents {
+    onVariants(selector().all()) { variant -> variant.sources.assets?.addGeneratedSourceDirectory(dmNotices, { it.outputDir }) }
 }
