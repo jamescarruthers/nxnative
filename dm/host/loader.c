@@ -27,12 +27,15 @@ uint64_t resolve_import(module_t *m, const char *name);
 int hle_implements(const char *name);
 void gate_register(uint64_t ret_addr, const char *kind, int arg, uint64_t orig);
 
+#ifdef __APPLE__
 static pthread_key_t key_value(unsigned i) {
     switch (i) {
     case KEY_K18: return g_key18; case KEY_KTLS: return g_keytls; case KEY_KTLR: return g_keytlr;
     default: return g_keygate;
     }
 }
+#endif
+#ifdef __APPLE__
 static void create_keys(void) {
     if (pthread_key_create(&g_key18, NULL) || pthread_key_create(&g_keytls, NULL) ||
         pthread_key_create(&g_keytlr, NULL) || pthread_key_create(&g_keygate, NULL)) die("cannot create the host key");
@@ -47,6 +50,30 @@ static void tsd_check(void) {
     if (((uint64_t *)(base & ~7ull))[off / 8] != 0x1234) die("TSD layout mismatch");
     pthread_setspecific(g_key18, 0);
 }
+#else
+// Linux / Android: the slots are dm_slot (dm.h), static TLS; the keys only name them
+static void create_keys(void) {
+    g_key18 = DM_SLOT_KEY_BASE + KEY_K18; g_keytls = DM_SLOT_KEY_BASE + KEY_KTLS; g_keytlr = DM_SLOT_KEY_BASE + KEY_KTLR; g_keygate = DM_SLOT_KEY_BASE + KEY_KGATE;
+    uint64_t tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    LOG("thread slots K18=%+lld KTLS=%+lld KTLR=%+lld KGATE=%+lld from tpidr_el0 (static TLS)", (long long)((uintptr_t)&dm_slot[KEY_K18] - tp), (long long)((uintptr_t)&dm_slot[KEY_KTLS] - tp),
+        (long long)((uintptr_t)&dm_slot[KEY_KTLR] - tp), (long long)((uintptr_t)&dm_slot[KEY_KGATE] - tp));
+}
+// The key page entry of a slot: its byte offset from tpidr_el0, the same in every thread for static TLS (the stub adds it to tpidr_el0 with a full 64-bit add)
+static uint64_t slot_offset(unsigned i) { uint64_t tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp)); return (uint64_t)((uintptr_t)&dm_slot[i] - tp); }
+// K slot check, as on Apple: what pthread_setspecific stores is what a stub reads at tpidr_el0 + the key page's offset. dm_linux_tsd_check repeats it on any thread
+// (a thread whose static TLS block sat elsewhere would fail here, not in the game)
+void dm_linux_tsd_check(void) {
+    if (!g_mod) return;   // no module loaded (unit tests)
+    const module_t *m = &g_mod[0];
+    void *old = pthread_getspecific(g_key18);
+    pthread_setspecific(g_key18, (void *)0x1234);
+    uint64_t tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    uint64_t off = *(const uint64_t *)(m->base + m->key_page_off + m->key_idx[KEY_K18] * 8);
+    if (*(volatile uint64_t *)(uintptr_t)(tp + off) != 0x1234) die("thread slot layout mismatch: K18 is not at tpidr_el0%+lld", (long long)off);
+    pthread_setspecific(g_key18, old);
+}
+static void tsd_check(void) { dm_linux_tsd_check(); }
+#endif
 
 static void build_symhash(module_t *m);
 static void parse_dynamic(module_t *m) {
@@ -505,7 +532,19 @@ static void read_layout(module_t *m, const char *dir) {
     if (!f) die("open %s", path);
     static const char *kn[KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
     char line[256], key[48]; unsigned long v; unsigned seen = 0;
+#ifndef __APPLE__
+    int linux_target = 0;
+#endif
     while (fgets(line, sizeof line, f)) {
+#ifndef __APPLE__
+        // The rewriter's target (DM_TARGET; patch_nso.py writes "# TARGET\t<target>" first, a word, not a number): a Linux host runs only a linux image, whose stubs reach the
+        // slots from tpidr_el0. An Apple image (no TARGET row) reads tpidrro_el0, which Linux keeps at 0: its first slot access would fault
+        if (!strncmp(line, "# TARGET", 8) && (line[8] == '\t' || line[8] == ' ')) {
+            char t[32] = ""; sscanf(line + 9, "%31s", t);
+            if (strcmp(t, "linux")) die("%s: rewritten for target %s, not linux; rewrite the modules with DM_TARGET=linux dm/tools/patch_nso.py", path, t[0] ? t : "(none)");
+            linux_target = 1; continue;
+        }
+#endif
         if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
         if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
         else if (!strcmp(key, "IMAGE_SIZE")) m->image_size = v;
@@ -571,6 +610,9 @@ static void read_layout(module_t *m, const char *dir) {
         }
     }
     fclose(f);
+#ifndef __APPLE__
+    if (!linux_target) die("%s: rewritten for Apple (no TARGET linux row): its stubs read tpidrro_el0; rewrite the modules with DM_TARGET=linux dm/tools/patch_nso.py", path);
+#endif
     if (!m->patch_off || m->key_page_off % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1)
         die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
@@ -700,7 +742,11 @@ static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
     uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
     memset(page, 0, m->key_page_size);
+#ifdef __APPLE__
     for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = (uint64_t)key_value(i) * 8;
+#else
+    for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = slot_offset(i);
+#endif
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);

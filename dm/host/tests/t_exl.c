@@ -151,7 +151,12 @@ int main(void) {
     size_t pg = (size_t)getpagesize();
     if (pg < 0x4000) pg = 0x4000;
     size_t total = 14 * pg;
+#ifdef __APPLE__
     uint8_t *span = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    // Linux can alias only shared memory (linux/include/mach/mach.h vm_remap): the modules' span is shared here, as the Linux loader must map it
+    uint8_t *span = mmap(NULL, total, PROT_NONE, MAP_SHARED | MAP_ANON, -1, 0);
+#endif
     assert(span != MAP_FAILED);
     g_test_rtld_slot = span;
     g_test_rtld_pg = pg;

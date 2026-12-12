@@ -2,7 +2,9 @@
 // Layout follows the public Horizon ABI: PosixTime = int64 seconds; CalendarTime = {s16 year, s8 month/day/hour/minute/second};
 // CalendarAdditionalInfo = {u32 day of week, u32 day of year, char time zone name[8], u32 DST, s32 UTC offset in seconds}.
 #include "hle.h"
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#endif
 #include <stdatomic.h>
 #include <time.h>
 
@@ -23,12 +25,16 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
     if (!n || n >= LOCATION_NAME_SIZE || *s == '/' || strstr(s, "..")) return 0;
     if (!strcmp(s, "UTC")) { memset(out, 0, LOCATION_NAME_SIZE); memcpy(out, "UTC", 3); return 1; }
     if (!strchr(s, '/')) return 0;
+#ifdef __APPLE__
     CFStringRef name = CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
     if (!name) return 0;
     CFTimeZoneRef tz = CFTimeZoneCreateWithName(NULL, name, false);
     CFRelease(name);
     if (!tz) return 0;
     CFRelease(tz);
+#else
+    if (!dm_linux_tz_known(s)) return 0;   // in the system's time zone database (linux/compat.c)
+#endif
     memset(out, 0, LOCATION_NAME_SIZE);
     memcpy(out, s, n);
     return 1;
@@ -39,6 +45,7 @@ static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
 // (CFTimeZoneCopySystem, sandbox-safe on both macOS and iOS) and falls back to "UTC".
 static void device_location_name(char out[LOCATION_NAME_SIZE]) {
     if (location_name_from_tz(getenv("TZ"), out)) return;
+#ifdef __APPLE__
     memset(out, 0, LOCATION_NAME_SIZE);
     CFTimeZoneRef tz = CFTimeZoneCopySystem();
     if (tz) {
@@ -53,6 +60,15 @@ static void device_location_name(char out[LOCATION_NAME_SIZE]) {
         CFRelease(tz);
     }
     memcpy(out, "UTC", 3);
+#else
+    memset(out, 0, LOCATION_NAME_SIZE);
+    char buf[LOCATION_NAME_SIZE];   // the system's zone: /etc/localtime's link or /etc/timezone, persist.sys.timezone on Android (linux/compat.c)
+    if (dm_linux_tz_system(buf, sizeof buf) && buf[0] && (strchr(buf, '/') || !strcmp(buf, "UTC") || !strcmp(buf, "GMT"))) {
+        strlcpy(out, !strcmp(buf, "GMT") ? "UTC" : buf, LOCATION_NAME_SIZE);
+        return;
+    }
+    memcpy(out, "UTC", 3);
+#endif
 }
 HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device time zone name → host time zone (IANA name)", Result, h_time_LocName, char *out) {
     device_location_name(out); return RES_OK;

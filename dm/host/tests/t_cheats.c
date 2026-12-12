@@ -126,7 +126,12 @@ int main(int argc, char **argv) {
     const char *tmp = getenv("TMPDIR");
     snprintf(root, sizeof root, "%s/t_cheats.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
+#ifdef __APPLE__
     img = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    // Linux can alias only shared memory (mremap with an old size of 0; linux/include/mach/mach.h vm_remap), so main's image is shared here, as the Linux loader must map it
+    img = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+#endif
     heap = calloc(1, 0x10000); heap_open = 0x10000;
     gas = mmap(NULL, GAS, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (gas == MAP_FAILED || mprotect(gas, 0x10000, PROT_READ | PROT_WRITE)) { perror("guest block"); return 1; }

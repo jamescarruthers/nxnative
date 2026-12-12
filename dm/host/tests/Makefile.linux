@@ -1,0 +1,78 @@
+# dm/host unit tests on Linux arm64 (glibc), the first step of the Android port: make -C dm/host/tests -f Makefile.linux GAME=<base game title ID> run
+# Each test is built by its own rule in Makefile, unchanged, with CLANG set to ../linux/cc.sh (aarch64 Linux target, the compat layer in ../linux, Apple-only flags dropped;
+# see that script), into build/linux/ (git ignores build/). On an x86_64 machine the tests run under qemu-user (RUN); on an arm64 Linux machine they run directly.
+# run builds and runs every test of LINUX_TESTS, keeps going past a failure, prints one line per test and a summary, and fails if any test failed or did not build.
+# The tests left out are listed in LINUX_SKIPPED with the reason.
+B = build/linux
+GAME ?=
+RUN ?= $(if $(filter aarch64 arm64,$(shell uname -m)),,qemu-aarch64-static -L /usr/aarch64-linux-gnu)
+LCC = $(abspath ../linux/cc.sh)
+SUB = $(MAKE) --no-print-directory -f Makefile B=$(B) CLANG=$(LCC) GAME=$(GAME)
+T = TMPDIR="$(abspath $(B))/tmp"
+
+# name: command (run from this folder, as Makefile's run does; $(B)/tmp is TMPDIR for all)
+LINUX_TESTS = t_language t_heap_size t_touch t_gesture t_oe t_friends t_thread_leak t_mii t_fpslock t_uecvar t_oodle t_swkbd t_err t_bigstack \
+  t_condvar t_condvar_old t_pollwait t_clockwait t_preempt t_pause t_pause_stress t_pctl t_sf t_audren_sv t_shared_font t_vorbis t_vorbis_divides \
+  t_hid t_haptics t_pad_hid t_pad_gip t_pad_xusb t_pad_steam t_pad_pro t_stick_deadzone t_switch2 t_jc1 t_motion t_motion_pro t_ctrl_prompt \
+  t_home_quit t_front_input t_input_map t_front_present t_dualsense_mic t_gates t_symbols t_nro t_server_environment t_system_event t_sync_wait \
+  t_arbitrate_lock t_notify_sched t_handoff_wait t_scheduler_config t_objmap t_stack_alloc t_nv t_vi_history t_nfc t_web_stack t_stall_log \
+  t_fs_archive t_fs_commit_list t_fs_directory t_fs_mutation t_mii_sysdata t_save_sync_metadata t_altstack t_time t_session_events t_exl \
+  t_linux_compat
+CMD_t_preempt = $(RUN) $(B)/t_preempt && $(RUN) $(B)/t_preempt --all-peers
+CMD_t_pause_stress = $(RUN) $(B)/t_pause_stress --seconds 1
+CMD_t_notify_sched = $(RUN) $(B)/t_notify_sched && $(RUN) $(B)/t_notify_sched --all-peers
+CMD_t_handoff_wait = $(RUN) $(B)/t_handoff_wait && $(RUN) $(B)/t_handoff_wait --all-peers
+CMD_t_scheduler_config = for m in default custom off empty large invalid backoff; do $(RUN) $(B)/t_scheduler_config $$m || exit 1; done
+CMD = $(if $(CMD_$(1)),$(CMD_$(1)),$(RUN) $(B)/$(1))
+
+# Left out, with the reason
+LINUX_SKIPPED = \
+  "t_watch_sample: tests the Mac's /usr/bin/sample launcher (crash.c, TARGET_OS_OSX only)" \
+  "t_resolution: its rule calls clang directly, not \$$(CLANG), so it cannot take the Linux target" \
+  "t_fs_case: its alias checks need a case-insensitive file system (APFS's default); on ext4 / f2fs no two guest names collide, so the host makes no alias to fail"
+# These need an arm64 machine; under qemu-user each has a check that cannot pass. t_account and t_account_save re-execute their own arm64 binary for a child, which
+# qemu-user cannot run without binfmt_misc, nor can t_save_sync's lock-across-execve check; in t_fs's two fork-and-abort checks qemu writes its own "uncaught target
+# signal" line over the child's stderr file, where the FATAL line was; t_cheats's DM_DETCLOCK check re-executes itself too. t_save_sync's unreadable-cloud checks (chmod 0) also need a user other than root.
+QEMU_ONLY_SKIPPED = t_account t_account_save t_save_sync t_fs t_cheats
+ifeq ($(RUN),)
+LINUX_TESTS += $(QEMU_ONLY_SKIPPED)
+else
+LINUX_SKIPPED += "t_account: re-executes its own arm64 binary, which qemu-user cannot run without binfmt_misc" \
+  "t_account_save: re-executes its own arm64 binary, which qemu-user cannot run without binfmt_misc" \
+  "t_save_sync: its lock-across-execve check re-executes its own arm64 binary (all its other checks pass as a non-root user)" \
+  "t_fs: in its fork-and-abort checks qemu-user writes its own signal line over the child's FATAL line (all its other checks pass)" \
+  "t_cheats: its DM_DETCLOCK check re-executes its own arm64 binary (162 of 163 checks pass; t_cheats --detclock alone passes)"
+endif
+
+.DEFAULT_GOAL := run
+.PHONY: run build one clean FORCE
+FORCE:
+ifeq ($(strip $(GAME)),)
+$(error GAME is not set: make -f Makefile.linux GAME=<base game title ID>)
+endif
+$(B)/t_linux_compat: t_linux_compat.c ../linux/compat.c ../linux/dispatch.c ../linux/dm_linux_compat.h $(wildcard ../linux/include/*/*.h ../linux/include/*.h) $(B)/.compat FORCE | $(B)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -I.. -I../gen/$(GAME) -o $@ t_linux_compat.c
+$(B):
+	mkdir -p $@
+# tests/Makefile's rules do not name the compat layer, which cc.sh adds: a change to it removes the built tests, so build makes them again
+COMPAT = ../linux/cc.sh ../linux/compat.c ../linux/dispatch.c ../linux/blocks.c ../linux/dm_linux_compat.h $(shell find ../linux/include -name '*.h')
+$(B)/.compat: $(COMPAT) | $(B)
+	rm -f $(addprefix $(B)/,$(LINUX_TESTS) $(QEMU_ONLY_SKIPPED))
+	touch $@
+build: $(B)/.compat | $(B)
+	@for t in $(filter-out t_linux_compat,$(LINUX_TESTS)); do $(SUB) $(B)/$$t >$(B)/$$t.build.log 2>&1 || echo "NOT BUILT $$t (see $(B)/$$t.build.log)"; done
+run: $(B)/t_linux_compat build
+	@mkdir -p $(B)/tmp; pass=0; fail=0; nb=0; failed=""; \
+	$(foreach t,$(LINUX_TESTS),if [ ! -x $(B)/$(t) ]; then echo "NOT BUILT $(t)"; nb=$$((nb+1)); failed="$$failed $(t)"; \
+	  elif ( $(T) && export TMPDIR && $(call CMD,$(t)) ) >$(B)/$(t).run.log 2>&1; then echo "PASS      $(t)"; pass=$$((pass+1)); \
+	  else echo "FAIL      $(t) (see $(B)/$(t).run.log)"; fail=$$((fail+1)); failed="$$failed $(t)"; fi;) \
+	for s in $(LINUX_SKIPPED); do echo "SKIPPED   $$s"; done; \
+	ns=0; for s in $(LINUX_SKIPPED); do ns=$$((ns+1)); done; echo "linux tests: $$pass passed, $$fail failed, $$nb not built, $$ns skipped"; \
+	[ -z "$$failed" ] || { echo "failed or not built:$$failed"; exit 1; }
+# one test: make -f Makefile.linux GAME=<id> one T1=t_fs
+one: | $(B)
+	$(if $(filter t_linux_compat,$(T1)),$(MAKE) --no-print-directory -f Makefile.linux GAME=$(GAME) $(B)/t_linux_compat,$(SUB) $(B)/$(T1))
+	@mkdir -p $(B)/tmp; $(T) && export TMPDIR && $(call CMD,$(T1))
+clean:
+	rm -rf $(B)

@@ -47,6 +47,7 @@ uintptr_t dm_bigstack_top(uintptr_t sp) {
 // dm_bigstack_enter_n takes their size in x17 (16-64 bytes, a multiple of 16; the take-over's stub sets it). Frame (on the original stack, 0xb0 bytes): +0x00 x0-x8, x16,
 // +0x50 d0-d7, +0x90 x17 / x19, +0xa0 x29 / x30. After the switch the original sp and the game's return address are stored at the new stack top, the stack arguments copied below
 // them, and x19 (callee-saved, so the implementation keeps it) holds where the pair is; the sp and x19 are restored when the implementation returns
+#ifdef __APPLE__
 __asm__(
     ".text\n"
     ".p2align 2\n"
@@ -115,6 +116,74 @@ __asm__(
     "    ldp x29, x30, [sp, #0xa0]\n"
     "    add sp, sp, #0xb0\n"
     "    br x16\n");
+#else
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl dm_bigstack_enter\n"
+    ".hidden dm_bigstack_enter\n"
+    ".type dm_bigstack_enter, %function\n"
+    "dm_bigstack_enter:\n"
+    "    mov x17, #0\n"
+    // ELF has no atoms: the fall-throughs into dm_bigstack_enter_n and dm_bigstack_ret stay in place within .text
+    ".globl dm_bigstack_enter_n\n"
+    ".hidden dm_bigstack_enter_n\n"
+    "dm_bigstack_enter_n:\n"
+    "    sub sp, sp, #0xb0\n"
+    "    stp x29, x30, [sp, #0xa0]\n"
+    "    add x29, sp, #0xa0\n"
+    "    stp x0, x1, [sp, #0x00]\n"
+    "    stp x2, x3, [sp, #0x10]\n"
+    "    stp x4, x5, [sp, #0x20]\n"
+    "    stp x6, x7, [sp, #0x30]\n"
+    "    stp x8, x16, [sp, #0x40]\n"
+    "    stp d0, d1, [sp, #0x50]\n"
+    "    stp d2, d3, [sp, #0x60]\n"
+    "    stp d4, d5, [sp, #0x70]\n"
+    "    stp d6, d7, [sp, #0x80]\n"
+    "    stp x17, x19, [sp, #0x90]\n"
+    "    mov x0, sp\n"
+    "    bl dm_bigstack_top\n"
+    "    mov x17, x0\n"
+    "    ldp x0, x1, [sp, #0x00]\n"
+    "    ldp x2, x3, [sp, #0x10]\n"
+    "    ldp x4, x5, [sp, #0x20]\n"
+    "    ldp x6, x7, [sp, #0x30]\n"
+    "    ldp x8, x16, [sp, #0x40]\n"
+    "    ldp d0, d1, [sp, #0x50]\n"
+    "    ldp d2, d3, [sp, #0x60]\n"
+    "    ldp d4, d5, [sp, #0x70]\n"
+    "    ldp d6, d7, [sp, #0x80]\n"
+    "    cbz x17, 1f\n"
+    "    mov x9, sp\n"
+    "    ldr x10, [x9, #0xa8]\n"         // the game's return address
+    "    ldr x11, [x9, #0x90]\n"         // bytes of stack arguments
+    "    mov sp, x17\n"
+    "    stp x9, x10, [sp, #-16]!\n"
+    "    mov x19, sp\n"
+    "    add x12, x9, #0xb0\n"           // the caller's stack arguments: its sp at the call
+    "    sub sp, sp, x11\n"
+    "    mov x13, sp\n"
+    "    cbz x11, 3f\n"
+    "2:  ldp x14, x15, [x12], #16\n"
+    "    stp x14, x15, [x13], #16\n"
+    "    subs x11, x11, #16\n"
+    "    b.ne 2b\n"
+    "3:  blr x16\n"
+    ".globl dm_bigstack_ret\n"
+    ".hidden dm_bigstack_ret\n"
+    "dm_bigstack_ret:\n"
+    "    ldr x9, [x19]\n"
+    "    mov sp, x9\n"
+    "    ldr x19, [sp, #0x98]\n"
+    "    ldp x29, x30, [sp, #0xa0]\n"
+    "    add sp, sp, #0xb0\n"
+    "    ret\n"
+    "1:\n"
+    "    ldp x29, x30, [sp, #0xa0]\n"
+    "    add sp, sp, #0xb0\n"
+    "    br x16\n");
+#endif
 
 // The return address inside an implementation that came through the switch is _dm_bigstack_ret; the game's own is in the slot the entry stored below this thread's host stack top. Only the outermost
 // take-over of a thread switches (a nested one already runs off the guest block and is jumped to directly), so that slot belongs to the call in progress
@@ -131,8 +200,13 @@ static void log_emit(const char *fmt, va_list *ap) {
     flockfile(stderr); vfprintf(stderr, fmt, *ap); fputc('\n', stderr); funlockfile(stderr);
 }
 void log_emit_bs(const char *fmt, va_list *ap);
+#ifdef __APPLE__
 __asm__(".text\n.p2align 2\n.globl _log_emit_bs\n.private_extern _log_emit_bs\n_log_emit_bs:\n"
         "    adrp x16, _log_emit@PAGE\n    add x16, x16, _log_emit@PAGEOFF\n    b _dm_bigstack_enter\n");
+#else
+__asm__(".text\n.p2align 2\n.globl log_emit_bs\n.hidden log_emit_bs\n.type log_emit_bs, %function\nlog_emit_bs:\n"
+        "    adrp x16, log_emit\n    add x16, x16, :lo12:log_emit\n    b dm_bigstack_enter\n");
+#endif
 void dm_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     log_emit_bs(fmt, &ap);

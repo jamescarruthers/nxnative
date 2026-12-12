@@ -15,7 +15,11 @@
 #include <mach/mach.h>
 #include <mach/vm_param.h>
 #include <TargetConditionals.h>
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>   // the volume's free space with what the system can purge (guest_file_free_important)
+#else
+#include <sys/statvfs.h>   // guest_file_free_important
+#endif
 #if TARGET_OS_IPHONE
 #include <os/proc.h>   // os_proc_available_memory
 #endif
@@ -191,6 +195,7 @@ static void guest_file_sweep(void);
 // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
 // The query asks the system's cache-delete service: 4-65 ms on the Mac, where it gave 14.73 GB for 14.71 of f_bavail (little is purgeable there). -1 when it fails
 static char g_gf_dir[1024];
+#ifdef __APPLE__
 static double guest_file_free_important(void) {
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)g_gf_dir, (CFIndex)strlen(g_gf_dir), true);   // a new URL each time: one caches the values it gave
     double r = -1; int64_t x; CFTypeRef v = NULL;
@@ -201,6 +206,13 @@ static double guest_file_free_important(void) {
     }
     CFRelease(u); return r;
 }
+#else
+// Linux / Android: no purgeable space to count (no cache-delete service), so the free space an unprivileged process may take: f_bavail
+static double guest_file_free_important(void) {
+    struct statvfs v;
+    return statvfs(g_gf_dir, &v) ? -1 : (double)v.f_bavail * (double)v.f_frsize;
+}
+#endif
 // Every second the room left on the files' disk (they all lie on one volume): its free space less what the files' dirty pages may take when the kernel writes them out. Under
 // DM_GUEST_FILE_MIN_FREE (default 2G) the game is stopped (exit code 87; the memory watchdog's is 86, hle_nvn.c), before a full disk leaves the kernel no room to write the guest's pages out.
 // What a full disk does, measured on the Mac (an APFS image of 300 MB, 600 MB of a shared file mapping written): msync returns 0 with 291 MB written, the other 309 MB stay dirty in memory
