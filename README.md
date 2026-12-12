@@ -167,6 +167,25 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/DonkeyKongBananza --platform mac-a
 
 You can also pass a complete update folder directly, for example `~/Games/DonkeyKongBananza/updates/458752`. The script treats a folder with `exefs/` and `romfs/` at its root as `base/`, including folders made by `nup extract`. Use `--icon <image>` (`ICON` in Spyder) to supply an icon for the app. To turn a dump folder into a NUP, run `nup pack ~/Games/DonkeyKongBananza game.nup`. See [The packing script in detail](docs/development.md#the-packing-script-in-detail) for more options.
 
+### Android (experimental)
+
+An Android app exists, but **no phone has run it yet**: expect it not to start a game. It is meant for arm64 phones with Android 13 or later and Vulkan 1.3; the first target is a Snapdragon 8 Gen 2. Only NVN games can be packed for it; the script refuses Vulkan and OpenGL games and a few others, with the reason.
+
+Build it with `--platform android`. You also need the Android SDK and NDK r27c, a JDK, Gradle, `spirv-val` and a shader translator built for your machine; the script names whatever is missing before it starts ([Android output](docs/development.md#android-output)):
+
+```
+python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --platform android
+```
+
+The script writes a folder beside your game with the app (`.apk`) and a `game` folder, and prints the commands that copy them. Install the app, open it once, then copy the game folder:
+
+```
+adb install -r <the .apk>
+adb push <the game folder> /sdcard/Android/data/nxnative.android.t<title ID, in lower case>/files/
+```
+
+Or copy the game folder to the phone in any way and choose it with the app's **Import a game folder**. The game files stay out of the APK.
+
 ## Discussions
 
 Use [Discussions](https://github.com/seedds/nxnative/discussions) for questions, ideas and reports on how games run on your Mac or iPhone. File bug reports in [Issues](https://github.com/seedds/nxnative/issues) and include the log. Follow frame rate, resolution and which Macs hold 60 fps in [Ocarina of Time: state on main](https://github.com/seedds/nxnative/discussions/1789).

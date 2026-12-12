@@ -17,8 +17,9 @@ import java.util.Map;
  * <pre>
  *   game/dm/                 the host's modules folder (the host's first argument): the rewritten modules and their tables, from the NSP script
  *   game/romfs.img | romfs/  the RomFS (DM_ROMFS)
+ *   game/control.nacp, html/, romfs_programs/   beside the RomFS, where the host finds them without a variable, if the game has them
  *   game/aoc/                add-on content, if any (DM_AOC_DIR)
- *   game/shaders/            the shader libraries (DM_MSL_DIR; the Vulkan replay reads vk/ under it)
+ *   game/shaders/            the shader libraries (DM_MSL_DIR; the Vulkan replay reads v-&lt;DMSH_CHAIN&gt;-&lt;DMSH_VK_CHAIN&gt;/ under it)
  *   game/font/               the shared-font stand-ins (DM_FONT_DIR)
  *   game/env.txt             optional DM_* settings, one KEY=VALUE per line ('#' starts a comment)
  * </pre>

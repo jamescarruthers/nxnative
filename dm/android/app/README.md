@@ -89,13 +89,14 @@ The player's own, never in the APK. The game folder holds what the NSP script ma
 ```
 game/dm/                 the host's modules folder (its first argument)
 game/romfs.img | romfs/  the RomFS (DM_ROMFS)
+game/control.nacp        the game's control data, if any: the host reads it, html/ and romfs_programs/ beside the RomFS
 game/aoc/                add-on content (DM_AOC_DIR), if any
-game/shaders/            the shader libraries (DM_MSL_DIR; the replay reads vk/ under it)
+game/shaders/            the shader libraries (DM_MSL_DIR; the replay reads v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/ under it)
 game/font/               the shared-font stand-ins (DM_FONT_DIR)
 game/env.txt             optional DM_* settings, KEY=VALUE per line
 ```
 
-It is looked for in the app's internal storage (`files/game`, where "Import a game folder" copies a folder picked with the Storage Access Framework: the host opens files by path and maps them, which a document URI does not allow) and then in its external storage, `Android/data/<application ID>/files/game` (reached by `adb push` and by a computer's file transfer). Saves (`DM_SAVE`), temporary files, the SD card and system folders stay internal; the log (`log.txt`, the previous one `log.prev.txt`) and the album are external, so the player can fetch them. The NSP script does not yet write this layout for Android ([Host changes](#host-changes)).
+It is looked for in the app's internal storage (`files/game`, where "Import a game folder" copies a folder picked with the Storage Access Framework: the host opens files by path and maps them, which a document URI does not allow) and then in its external storage, `Android/data/<application ID>/files/game` (reached by `adb push` and by a computer's file transfer). Saves (`DM_SAVE`), temporary files, the SD card and system folders stay internal; the log (`log.txt`, the previous one `log.prev.txt`) and the album are external, so the player can fetch them. `scripts/build_ipa_from_nsp.py --platform android` writes this folder beside the APK ([docs/development.md](../../../docs/development.md#android-output)). The shader folder is the one the replay reads ([`vkr_shader.c`](../../gfx/vkr/vkr_shader.c) `vkr_shader_dir`); before this was written down, this page and `GameFiles.java` named it `vk/`, which the replay never read.
 
 ## Input, sound, lifecycle
 
@@ -107,7 +108,7 @@ It is looked for in the app's internal storage (`files/game`, where "Import a ga
 
 ## Host changes
 
-What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script. Items 1, 2 and 4 are made; the rest are open.
+What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script. Items 1, 2, 4 and 5 are made; the rest are open.
 
 1. **Made: the Android front end in `Makefile.linux`** (`dm/host`): on `TARGET=android` it links `native/host/front_android.c` and `frame_bridge_android.c` (include paths `native/common`, `native/host`, `dm/gfx/vkr`) in place of `linux/front_linux.c`, with `-landroid -lnativewindow`, and the app packs its `gen/android/<GAME>/dmhost`.
 2. **Made: the Vulkan replay on Android** (`Makefile.linux` `GFX=vk`, the default; `dm/gfx/vkr` in place of `linux/gfx_null_linux.c`): the front end's calls reach [`vkr_front.h`](../../gfx/vkr/vkr_front.h)'s three functions (its weak stand-ins answer only in a `GFX=null` host). What the app expects of them, and where it stands (none of it has run on a phone):
@@ -117,7 +118,7 @@ What this app needs from the owners of `dm/host`, `dm/gfx` and the NSP script. I
    - `front_window_covered()` is 1 while there is no surface or the activity is stopped. The replay does not read it: frames finished while the window is gone go to the offscreen screen, as `vkr_front.h` says, which costs a copy each.
 3. **The host as a shared library**, only for `inproc`: `main.c` built with `-Dmain=dm_main` (as `dm/ios` does), linked `-shared`, exporting `dm_main`, `dmf_host_post` and `dmf_host_set_sink`; and the thread-slot scheme the phone test picks (rewriter `DM_TARGET=linux` stubs, `loader.c`'s key page, `dm.h` `dm_slot`).
 4. **Made, untested on a Mac: `Makefile.linux` on a Mac**: the NDK's prebuilt folder follows the build machine (`NDK_HOST`: `darwin-x86_64` on macOS), and `TARGET=android` takes the NDK's own `llvm-ar`. `TARGET=linux` still needs a cross toolchain for aarch64 Linux (`clang --target=aarch64-linux-gnu` with a sysroot) and `llvm-ar`, which a Mac does not have by default.
-5. **The NSP script's Android output**: the game folder above (`dm/`, `romfs.img`, `aoc/`, `shaders/vk/`, `font/`) for a phone, as it now makes the iPhone's `Documents` files.
+5. **Made, untested on a phone: the NSP script's Android output**: `--platform android` rewrites the modules for Linux, builds the Vulkan shader library and the APK, and writes the game folder above with the commands that copy it ([docs/development.md](../../../docs/development.md#android-output); what it skips or refuses: [07-android.md](../../../docs/agents/07-android.md#8-what-is-open)). Checked with synthetic modules and shaders (`dm/tools/tests/test_nsp_android.py`, `test_nsp_android_shaders.py`), never with a game.
 6. **Background sound**: the AudioUnit on AAudio keeps its stream open while the activity is stopped (the guest clock is frozen, so it plays nothing new); `front_ios.m` mutes in the background. A front-end hook to pause the stream would save power.
 
 ## Unverified
