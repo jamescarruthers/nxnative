@@ -138,6 +138,8 @@ DM_LAN_PEERS	player	Comma, semicolon or space separated IPv4 addresses of other 
 DM_LAUNCHER	switch	`0` skips the iOS settings screen or the Mac settings window and starts the game at once, with the saved choices (on the Mac also `--no-launcher`)
 DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; `oe::ExecuteProgram` sets it for the program it starts; a relaunch removes it
 DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
+DM_LINUX_CC	switch	Compiler command `dm/host/linux/cc.sh` uses for the Linux and Android builds of the host and its tests (default `clang --target=aarch64-linux-gnu`; the NDK's `aarch64-linux-android29-clang` needs no `--target`)
+DM_LINUX_KEEP_SAN	switch	`=1` keeps the sanitizer flags `dm/host/linux/cc.sh` otherwise drops from the Linux build, for a toolchain that has the arm64 sanitizer runtimes
 DM_LOADHASH	diagnostic	`=1` logs an address-independent SHA-256 per module after loading
 DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
 DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO` only in native fullscreen on a mirrored display to work around macOS Direct-to-Display purple-band flicker (`front_mac.m`, issue #1821); `1` forces non-opaque (WindowServer composited) on every display; `0` forces opaque
