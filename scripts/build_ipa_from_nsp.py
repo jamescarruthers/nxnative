@@ -12,6 +12,10 @@
 # PLATFORM = 'mac-app' / --platform mac-app: everything 'mac' builds, then a self-contained, double-clickable Mac app of the game (dm/mac/pack_app.py) in the NSP folder, <game name>.app (OUT_IPA / -o
 #   names another path): the launcher dm/mac/launcher.c, the Mac host, the RomFS (APFS clones on the build's volume), the Mac shader libraries, the DLC and the rewritten modules inside it; the save
 #   in ~/Library/Application Support/nxnative/<title ID>/, the log in ~/Library/Logs/nxnative/<title ID>.log. Signed ad-hoc, or with MAC_SIGN / --mac-sign; no hardened runtime, no notarization.
+# PLATFORM = 'android' / --platform android (experimental; no phone has run it): the same steps up to the shader split, then the code modules rewritten for Linux (DM_TARGET=linux), the shaders as the chain's
+#   Vulkan output (dmsh_spv.py), the APK (scripts/build_apk.sh: the Android host, the app) and the game folder the app reads (dm/android/app/README.md, "Game files"), both in <stem>-android/ in the
+#   NSP folder (-o / OUT_IPA names another folder), and the adb commands that copy them to a phone. Needs the Android NDK and SDK, a JDK, Gradle and a shader translator for this machine (XLATE);
+#   what has no Android counterpart yet (the pipeline archive, prewarm lists, Metal, the frame-rate counter, the app icon, steps that boot the game in the Mac host) is skipped with a line saying so (android_*).
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
@@ -82,6 +86,7 @@ SHADER_FILES = False                    # True = an NVN game's shader library go
 PREPARE_XCODE = False                   # prepare a per-game Xcode project and add it to the workspace instead of packing an IPA; requires KEEP_EXTRACTED
 PLATFORM = 'ios'                        # 'ios' = the IPA (or the Xcode project); 'mac-app' = a double-clickable Mac app of the game; 'mac' = development: build only what running the game on this Mac needs (Mac shaders, the Mac host), no iOS shaders,
                                         #   Xcode project or IPA; keeps the extracted files and prints the command that runs the game (needs Apple silicon)
+                                        #   'android' (experimental) = an APK and the game folder for an Android phone (needs the Android NDK and SDK, a JDK, Gradle; XLATE on a machine other than a Mac)
 MAC_SIGN = ''                            # PLATFORM 'mac-app': the codesign identity for the app, e.g. 'Developer ID Application: <name> (<team>)' (empty = ad-hoc); never with the hardened runtime
 TEAM_ID = ''                            # optional Apple team ID; empty = DM_TEAM_ID environment, saved Xcode selection, or select in Xcode
 XCODE_WORKSPACE = ''                    # shared .xcworkspace (empty = NxNative.xcworkspace beside the game's NSP folder)
@@ -2251,7 +2256,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     except OSError: own = []
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
     key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
-                      {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
+                      {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES', 'DM_TARGET')}, own,
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)')
@@ -3825,16 +3830,25 @@ def mac_host(py, repo, work, env, logs, g):
     PROG.stage('Mac host', step='building')
     host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     PROG.set(step='shared fonts')
+    font = shared_fonts(py, repo, work, env, logs)
+    PROG.end(str(host))
+    return host, font
+
+
+FONT_SOURCE = '/System/Library/Fonts/Supplemental/Arial Unicode.ttf'   # make_shared_fonts.py's source font (STD_FONT names another)
+
+
+def shared_fonts(py, repo, work, env, logs):
+    """The shared-font stand-ins (make_shared_fonts.py: one per type, into <id>_build/font, made again when the tools or the source font changed); the Mac host's and the Android game folder's"""
     font, kf = work / 'font', work / 'font.key'
-    src = Path(os.environ.get('STD_FONT') or '/System/Library/Fonts/Supplemental/Arial Unicode.ttf')
+    src = Path(os.environ.get('STD_FONT') or FONT_SOURCE)
     st = src.stat() if src.is_file() else None
     key = fingerprint(('files', [repo / 'dm/tools/make_shared_fonts.py', repo / 'dm/tools/make_ext_font.py']), ('font', str(src), st and st.st_size, st and int(st.st_mtime)))
     if not ((font / 'korean.ttf').is_file() and reused(kf, key) is not None):
         rmtree(kf); rmtree(font); font.mkdir(parents=True, exist_ok=True)
         run([py, repo / 'dm/tools/make_shared_fonts.py', font, src], logs / 'make_shared_fonts.log', env=env)
         kf.write_text(f'{key}\n')
-    PROG.end(str(host))
-    return host, font
+    return font
 
 
 def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, env_file='', partial=False, parts=None, jit=False, nvn_runtime=None, romfs=None, program_index=None):
@@ -4058,6 +4072,257 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     PROG.end(f'{out.name}, ' + ('reused (inputs unchanged)' if unchanged else amount(tree_size(out)[1], 'B')))
 
 
+# ---- Android (PLATFORM 'android', experimental: dm/android/app/README.md, docs/agents/07-android.md) ----
+# The stages that do not depend on the target (input scan, profile, extraction, DLC, shader split) are the iOS build's. Switched: the rewrite (DM_TARGET=linux, into patched_<version>_linux),
+# the shaders (the chain's Vulkan output, dmsh_spv.py, into shader/vk/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/), the host and the app (scripts/build_apk.sh) and the pack (the game folder the app reads).
+# Skipped with a line (android_skip): what is Metal's or the iPhone app's (the pipeline archive, prewarm lists, the frame-rate counter, the icon) and the steps that boot the game in the Mac host,
+# which would run Apple-rewritten modules (the heap and address region checks). Refused (android_refuse): what the Android path cannot build yet (Vulkan and GL games, captures in the Mac host).
+ANDROID_REWRITE = '_linux'   # patched_<version>_linux, nro_<version>_linux: the Linux rewrite beside the Apple one, so neither replaces the other
+ANDROID_NDK = '/opt/ndk/android-ndk-r27c'   # scripts/build_apk.sh's defaults (ANDROID_NDK_HOME, ANDROID_HOME override them)
+ANDROID_NDK_REVISION, ANDROID_NDK_PACKAGE = '27.2', '27.2.12479018'   # r27c's Pkg.Revision (source.properties) and its sdkmanager package
+ANDROID_SDK = '/opt/android-sdk'
+FONT_LETTERS = '/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf'   # make_shared_fonts.py's letters of the button icons (make_ext_font.py)
+VK_CHAIN_H = 'dm/gfx/nvn/dmsh_vk_chain.h'   # the Vulkan output version the Android host is compiled with (dmsh_spv.py --header)
+VK_BUILD = '_v_build.json'   # dmsh_spv.py's report in the library folder: each shader key, ok or why not
+
+
+def android_skip(what, why):   # something the Apple build makes that has no Android counterpart yet: said, never silent
+    say(f'skipped for Android: {what}: {why}')
+
+
+def android_refuse(what, why):
+    raise BuildError(f'not on the Android path yet: {what} ({why}); docs/agents/07-android.md lists what is open')
+
+
+def android_options(args):
+    """Options of the Apple builds with no Android meaning: given on the command line they stop the build; set in "Settings" (for the Apple builds) they are skipped with a line"""
+    given = [o for o, on in (('--prepare-xcode', args.prepare_xcode), ('--romfs separate', args.romfs == 'separate'), ('--shader-files', args.shader_files),
+                             ('--acnh-speedfix', getattr(args, 'acnh_speedfix', None)), ('--romfs-overlay', getattr(args, 'romfs_overlay', None)), ('--gpu', args.gpu),
+                             ('--default-gpu', getattr(args, 'default_gpu', None)), ('--team-id', args.team_id), ('--xcode-workspace', args.xcode_workspace)) if on]
+    if given: raise BuildError(f'{", ".join(given)}: {"an option" if len(given) == 1 else "options"} of the Apple builds, which --platform android does not take')
+    for name, on in (('PREPARE_XCODE', PREPARE_XCODE), ('ROMFS \'separate\'', args.romfs is None and ROMFS == 'separate'), ('SHADER_FILES', args.shader_files is None and SHADER_FILES),
+                     ('PSO_GPUS', PSO_GPUS), ('PSO_DEFAULT_GPU', PSO_DEFAULT_GPU), ('TEAM_ID', TEAM_ID), ('MAC_SIGN', MAC_SIGN)):
+        if on: android_skip(f'the setting {name}', 'it is for the Apple builds')
+
+
+def android_tools(env):
+    """What scripts/build_apk.sh needs, found as it finds them: [what is missing, and how to get it]"""
+    missing, path = [], env.get('PATH')
+    ndk = Path(env.get('ANDROID_NDK_HOME') or ANDROID_NDK)
+    if not (ndk / 'toolchains/llvm/prebuilt').is_dir(): missing.append(f'the Android NDK r27c (none at {ndk}: set ANDROID_NDK_HOME)')
+    else:   # r27c exactly: the host is built and its packed notices are checked against that release (another NDK at ANDROID_NDK_HOME, as CI runners have, is not it)
+        try: rev = re.search(r'^Pkg\.Revision\s*=\s*(\S+)', (ndk / 'source.properties').read_text(errors='replace'), re.M)
+        except OSError: rev = None
+        if not rev or not rev.group(1).startswith(ANDROID_NDK_REVISION + '.'):
+            missing.append(f'the Android NDK r27c ({ndk} is {"release " + rev.group(1) if rev else "an NDK without source.properties"}, not {ANDROID_NDK_REVISION}.x: '
+                           f'sdkmanager "ndk;{ANDROID_NDK_PACKAGE}", then set ANDROID_NDK_HOME to it)')
+    sdk = Path(env.get('ANDROID_HOME') or env.get('ANDROID_SDK_ROOT') or ANDROID_SDK)
+    if not (sdk / 'platforms/android-35/android.jar').is_file():
+        missing.append(f'the Android SDK with platform 35 (none under {sdk}: set ANDROID_HOME; sdkmanager "platforms;android-35" "build-tools;35.0.0")')
+    elif not any((sdk / 'build-tools').glob('*')): missing.append(f'the Android SDK build-tools (none under {sdk}: sdkmanager "build-tools;35.0.0")')
+    if not shutil.which('java', path=path): missing.append('java (a JDK 17 or later) on PATH')
+    if not (env.get('GRADLE') or shutil.which('gradle', path=path)): missing.append('gradle (Gradle 8.13 up to 9.5) on PATH, or GRADLE=<its bin/gradle>')
+    missing += [f'{t} on PATH' for t in ('make', 'bash') if not shutil.which(t, path=path)]
+    return missing
+
+
+def android_translator(repo, env):
+    """The shader translator the Vulkan output runs (dmsh_spv.py XLATE): XLATE, else the in-repo one (a macOS executable). (path, what is wrong or None): it must run here and be built from
+    this repository's sources, as dmsh_spv.py checks (on Linux: dotnet publish, docs/reference/shaders.md, "Vulkan output of the translation chain")"""
+    import dmsh_chain
+    x = Path(env.get('XLATE') or repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate')
+    how = 'set XLATE to a build of dm/gfx/tools/dmsh_xlate for this machine (docs/reference/shaders.md, "Vulkan output of the translation chain")'
+    try: r = subprocess.run([str(x), '--source-sha'], capture_output=True, text=True, env=env, timeout=60, errors='replace')
+    except (OSError, subprocess.SubprocessError) as e: return x, f'a shader translator that runs here ({x}: {e}): {how}'
+    want = dmsh_chain.xlate_source_sha()
+    if r.returncode or r.stdout.strip() != want: return x, f'a shader translator built from this repository ({x} gives {r.stdout.strip() or "exit code " + str(r.returncode)}, the sources {want}): {how}'
+    return x, None
+
+
+def android_prereqs(repo, env):
+    """Everything the Android build needs, checked before the input is read, so a machine without them stops at once with all of them named. Returns the translator"""
+    missing = [m for m in ('lz4.block', 'capstone', 'fontTools', 'zbic') if not _importable(m)] + ([] if _importable('compression.zstd') or _importable('backports.zstd') else ['backports.zstd'])
+    need = [f'the Python modules {", ".join(missing)} (pip install lz4 "capstone>=5,<6" fonttools zbic backports.zstd; backports.zstd only before Python 3.14)'] if missing else []
+    need += android_tools(env)
+    if not (env.get('SPIRV_VAL') or shutil.which('spirv-val', path=env.get('PATH'))): need.append('spirv-val (SPIRV-Tools) on PATH, or SPIRV_VAL=<path>')
+    xlate, why = android_translator(repo, env)
+    if why: need.append(why)
+    if need: raise BuildError('the Android build needs ' + '; '.join(need))
+    if 'capstone' not in missing: check_capstone()
+    return xlate
+
+
+def android_out(out_file, out_home, ipa, shadowed):
+    """The folder of the Android build: the APK and game/ in <the profile's ipa name>-android beside the build folder, or -o / OUT_IPA (an existing folder: that name in it)"""
+    if out_file is not None:
+        if out_file.suffix.lower() in ('.apk', '.ipa', '.app'): raise BuildError(f'-o / OUT_IPA names the folder of the Android build (the APK and game/ go into it), not a file: {out_file}')
+        return out_file
+    return out_home / f'{Path(ipa).stem}{"-provisional" if shadowed else ""}-android'
+
+
+def android_identity(g, name, asked_name, asked_bundle):
+    """The app's name and application ID as scripts/build_apk.sh gives them (dm/android/app/build.gradle): the profile's name, nxnative.android.t<profile ID in lower case>"""
+    if asked_name: android_skip('--app-name / APP_NAME', 'the Android app is named after the game profile (scripts/build_apk.sh)')
+    if asked_bundle: android_skip('--bundle-id / BUNDLE_ID', 'the Android application ID is nxnative.android.t<profile ID>')
+    return g.get('name') or name, f'nxnative.android.t{g.id.lower()}'
+
+
+def android_graphics(gfx, src, *, glslc, vkcap, glcap, nvn_gl, uedec):
+    """What the Android path cannot build yet: the Vulkan replay runs NVN games, and every capture or decoder below boots the game in the Mac host, which runs Apple-rewritten modules"""
+    if gfx in ('vulkan', 'gl'): android_refuse(f'a {"Vulkan" if gfx == "vulkan" else "OpenGL"} game', 'the Android replay runs NVN games; the Vulkan and GL layers are built on Metal')
+    for on, what in ((glslc, 'shaders the game compiles at run time'), (vkcap or glcap, 'shaders the game makes at run time'), (nvn_gl, 'a second renderer\'s run-time GLSL'),
+                     (uedec, 'Unreal Engine shaders'), (gfx == 'nvn' and src['oodle_packs'][0], 'shader archives the game\'s own decoder reads'),
+                     (gfx == 'nvn' and src['ue_legacy'][0], 'legacy Unreal Engine shader archives')):
+        if on: android_refuse(what, 'their capture boots the game in the Mac host')
+
+
+def android_nro_check(nro_dir, g):   # capture_nro's first question: an NRO the game registers and no file holds is captured by booting the game in the Mac host
+    try: missing = dict(l.split('\t') for l in (nro_dir / 'missing.tsv').read_text().splitlines() if l)
+    except OSError: return
+    want = set(missing) - set(g.words('nro_optional', ''))
+    if want: android_refuse(f'{len(want)} NRO(s) the game decodes at run time', 'their capture boots the game in the Mac host')
+
+
+def vk_chain_of(repo):   # the Vulkan output version dm/gfx/nvn/dmsh_vk_chain.h holds (None when it has none)
+    try: m = re.search(r'#define DMSH_VK_CHAIN "(.*)"', (repo / VK_CHAIN_H).read_text())
+    except OSError: return None
+    return m.group(1) if m else None
+
+
+def vk_chain_header(py, repo, env, logs):
+    """The Vulkan output version header, written again when the source gives another version (as chain_header): dmsh_spv.py build stops on a stale one, and the host reads it"""
+    r = subprocess.run([str(py), str(repo / 'dm/gfx/tools/dmsh_spv.py')], env=env, capture_output=True, text=True)
+    if r.returncode or not r.stdout.split(): raise BuildError(f'dmsh_spv.py exit code {r.returncode}: {(r.stderr.strip() or "no version")[-500:]}')
+    want, have = r.stdout.split()[-1], vk_chain_of(repo)
+    if have == want: return
+    run([py, repo / 'dm/gfx/tools/dmsh_spv.py', '--header'], logs / 'dmsh_spv_header.log', env=env)
+    say(f'Vulkan output version header rewritten: {repo / VK_CHAIN_H} held {have or "no version"}, the source tree gives {want}')
+
+
+def android_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None):
+    """The Android shaders: the chain's Vulkan output of the shader package (dmsh_spv.py build), into sh/vk/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/, the folder the Vulkan replay reads under DM_MSL_DIR.
+    Reused, as build_shaders, when the package (pkg_key: its content), the tools (dmsh_spv.py with its imports, dmsh_vk_abi.h, the chain's files), the translator's bytes, the profile's shader inputs
+    and spirv-val are as at the last build (key: sh/vk/v-<…>.key). Shaders that do not translate are listed with their reason in the folder's _v_build.json; none translating stops the build.
+    Other versions' folders in sh/vk go once this one is built. Returns the library folder"""
+    PROG.stage('Android shaders', step='checking the inputs')
+    root = sh / 'vk'; lib = root / f'v-{chain_of(repo)}-{vk_chain_of(repo)}'; kf, log = root / f'{lib.name}.key', logs / 'dmsh_spv.log'
+    tool = repo / 'dm/gfx/tools/dmsh_spv.py'
+    sval = env.get('SPIRV_VAL') or shutil.which('spirv-val', path=env.get('PATH')) or 'spirv-val'
+    pairs = [g.table('shader_pairs.tsv')] + [side_table(g, sh / 'pkg', n) for n in SPLIT_SIDE_TABLES]
+    key = fingerprint(pkg_key, ('files', python_tool_files(repo, 'dm/gfx/tools/dmsh_spv.py', ('dm/gfx/tools', 'dm/tools', 'dm/games')) + [repo / 'dm/gfx/nvn/dmsh_vk_abi.h'] + chain_files(repo)),
+                      translator_key(xlate), shader_profile_key(py, repo, env, g), ('files', pairs), ('cmd', [sval, '--version']), env=env) if pkg_key else None
+
+    def prune():   # the folders (and images, keys) of other chain or Vulkan output versions: the replay reads only lib
+        for p in sorted(root.glob('v-*')):
+            if p.name.removesuffix('.img').removesuffix('.key') != lib.name: rmtree(p)
+
+    if key and (lib / VK_BUILD).is_file() and (note := reused(kf, key)) is not None:
+        prune(); PROG.end(f'{note}, reused (inputs unchanged)'); return lib
+    rmtree(kf); root.mkdir(parents=True, exist_ok=True)
+    PROG.set(step='translating')
+    run([py, tool, 'build', sh / 'pkg', root], log, env=dict(env, XLATE=str(xlate), SPIRV_VAL=sval), ok=(1,))   # 1: some shaders did not translate (each is in the report)
+    try: report = json.loads((lib / VK_BUILD).read_text())
+    except (OSError, ValueError) as e: raise BuildError(f'dmsh_spv.py wrote no report {lib / VK_BUILD} ({e}; full output: {log})') from None
+    ok = sum(1 for v in report.values() if v == 'ok')
+    if report and not ok: raise BuildError(f'none of the {len(report):,} shaders translated to Vulkan (each one\'s reason: {lib / VK_BUILD}; full output: {log})')
+    note = f'{ok:,} of {len(report):,} shaders ready' + (f'; {len(report) - ok:,} failed, each with its reason in {lib / VK_BUILD}' if ok < len(report) else '')
+    if key: kf.write_text(f'{key}\n{note}\n')
+    prune()
+    PROG.end(note)
+    return lib
+
+
+def android_fonts(py, repo, work, env, logs):
+    """The shared-font stand-ins for the game folder (shared_fonts), cut from macOS's fonts: on a machine without them, the ones an earlier build of this game made, else none (said)"""
+    font = work / 'font'
+    if Path(os.environ.get('STD_FONT') or FONT_SOURCE).is_file() and Path(FONT_LETTERS).is_file(): return shared_fonts(py, repo, work, env, logs)
+    if (font / 'korean.ttf').is_file():
+        say(f'shared fonts: this machine has not the macOS fonts they are cut from; the game folder takes those an earlier build made ({font})'); return font
+    android_skip('the shared-font stand-ins (font/)', 'make_shared_fonts.py cuts them from macOS\'s Arial Unicode and Arial Rounded Bold, which this machine lacks; build on a Mac, '
+                 'or copy the font/ folder of a Mac build of this game into the game folder: without them the host logs [RED] at the first shared font a game asks for')
+    return None
+
+
+def android_env(lang, env_file):
+    """The game folder's env.txt: the game language, then the environment file's switches (DM_MOTION=0 among them without motion). The app passes only DM_* lines (GameFiles.java)"""
+    pairs = {'DM_LANG': lang}
+    for k, v in (env_file_pairs(env_file) if env_file else {}).items():
+        if k.startswith('DM_'): pairs[k] = v
+        else: android_skip(f'{k} from the environment file', 'the Android app passes only DM_* switches to the host')
+    return pairs
+
+
+def android_apk(repo, g, work, env, logs, out_apk):
+    """The stage "APK": scripts/build_apk.sh for the profile (the Android host, Makefile.linux TARGET=android, with the app's front end and the Vulkan replay; the JNI library; Gradle), which finds
+    a provisional or derived profile through DM_GAMES_DIR in env as make does. Its own builds are incremental (make, Gradle); the APK is copied to out_apk"""
+    PROG.stage('APK', step='the Android host, the app\'s native library and Gradle')
+    built_dir = work / 'apk'
+    run(['bash', repo / 'scripts/build_apk.sh', '--game', g.id, '--out', built_dir], logs / 'build_apk.log', env=dict(env, GAME=g.id))
+    built = built_dir / f'{g.id}.apk'
+    if not built.is_file(): raise BuildError(f'scripts/build_apk.sh made no {built} (full output: {logs / "build_apk.log"})')
+    out_apk.parent.mkdir(parents=True, exist_ok=True)
+    part = out_apk.with_name(out_apk.name + '.partial'); shutil.copyfile(built, part); os.replace(part, out_apk)
+    PROG.end(f'{out_apk.name}, {amount(out_apk.stat().st_size, "B")}')
+    return out_apk
+
+
+IGNORED = shutil.ignore_patterns('._*', '.DS_Store')   # Finder's files on an exFAT drive: never game files
+
+
+def android_game_folder(dst, patched, romfs, dlc_roms, vk_lib, font, control, envs):
+    """The stage "game folder": what the app reads (dm/android/app/README.md, "Game files"; GameFiles.java sets the host's environment from it), made in <dst>.partial and swapped in whole:
+      dm/                       the rewritten modules and their tables (the host's first argument)
+      romfs.img | romfs/        the RomFS (DM_ROMFS)
+      control.nacp, html/, romfs_programs/   beside the RomFS, where the host finds them without a variable (hle.h dm_control_read, hle_web.c, hle_fs.c MountRom by program index)
+      aoc/                      the DLC images (DM_AOC_DIR)
+      shaders/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/   the Vulkan shader library, the folder the replay reads under DM_MSL_DIR (vkr_shader.c; it does not read the packed .img yet)
+      font/                     the shared-font stand-ins (DM_FONT_DIR)
+      env.txt                   the DM_* switches (the game language first)
+    Files are hard links to the build's own where the volume allows (no second copy of a many-GB RomFS), else copies. font: a callable giving the font folder or None"""
+    PROG.stage('game folder', step='shared fonts')
+    fonts = font()
+    PROG.set(step='linking the files')
+    part = dst.with_name(dst.name + '.partial'); rmtree(part); part.mkdir(parents=True)
+    copies = []
+
+    def place(s, d):
+        try: os.link(s, d)
+        except OSError: shutil.copy2(s, d); copies.append(d)
+        return d
+
+    def tree(s, d): shutil.copytree(s, d, copy_function=place, ignore=IGNORED)
+    tree(patched, part / 'dm')
+    if os.path.isfile(romfs): place(romfs, part / 'romfs.img')
+    else: tree(romfs, part / 'romfs')
+    if os.path.isfile(control): place(control, part / 'control.nacp')
+    for n in ('html', 'romfs_programs'):
+        d = Path(romfs).parent / n
+        if d.is_dir(): tree(d, part / n)
+    if dlc_roms:
+        (part / 'aoc').mkdir()
+        for p in dlc_roms: tree(p, part / 'aoc' / p.name) if p.is_dir() else place(p, part / 'aoc' / p.name)
+    if vk_lib: tree(vk_lib, part / 'shaders' / vk_lib.name)
+    if fonts: tree(fonts, part / 'font')
+    (part / 'env.txt').write_text('# DM_* switches the app passes to the host (GameFiles.java), one KEY=VALUE per line; written by scripts/build_ipa_from_nsp.py\n'
+                                  + ''.join(f'{k}={v}\n' for k, v in envs.items()))
+    swap_in(part, dst)
+    n, size = tree_size(dst)
+    PROG.end(f'{n:,} files, {amount(size, "B")}' + (f'; {len(copies):,} copied (another volume than the build folder\'s), the rest linked' if copies else ', linked to the build\'s files'))
+
+
+def android_done(out, apk, app_id):
+    """The end of an Android build: where the APK and the game folder are, and the commands that put them on a phone (adb, from the Android SDK's platform-tools)"""
+    files = f'/sdcard/Android/data/{app_id}/files'
+    q = lambda v: shlex.quote(str(v))
+    say(f'done: {apk} ({amount(apk.stat().st_size, "B")}) and the game folder {out / "game"} ({amount(tree_size(out / "game")[1], "B")})')
+    say('[RED] experimental: no phone has run this app yet. For an arm64 phone with Android 13 or later and Vulkan 1.3 (the first target: a Snapdragon 8 Gen 2)')
+    say('install the app, open it once (Android then makes its folder), and copy the game folder to the phone:')
+    PROG.say(f'  adb install -r {q(apk)}')
+    PROG.say(f'  adb push {q(out / "game")} {files}/')
+    say(f'to replace a game folder copied before, remove it first: adb shell rm -r {files}/game. Or copy the game folder to the phone in any way and pick it with the app\'s '
+        f'"Import a game folder", which copies it into the app\'s own storage. The log: adb pull {files}/log.txt')
+
+
 def last_build_path(app):
     """Per-title machine-local record of the last Mac app build's source input and options, shared between Terminal runs and the GUI."""
     return Path(os.path.expanduser('~/Library/Application Support/nxnative')) / f'{app:016X}' / 'last_build.json'
@@ -4132,9 +4397,11 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
-    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+    ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app', 'android'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
-                    'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
+                    'Mac app of the game (default: <game name>.app in the NSP folder, -o names another); android = experimental, untested on any phone: an APK and the game folder the app reads, '
+                    'in <stem>-android/ in the NSP folder (-o names the folder), with the commands that copy them to the phone; needs the Android NDK and SDK, a JDK and Gradle, and XLATE (a shader translator '
+                    'for this machine) on a machine other than a Mac (default: the PLATFORM setting, ios)')
     ap.add_argument('--icon', help='the app icon, a JPEG or PNG of any size (default: the ICON setting, else the game\'s icon from its control data; a dump or NUP may have none)')
     ap.add_argument('--fallback-icon', help='the app icon only when --icon / ICON is not given and the game has none of its own (a dump or NUP without one), a JPEG or PNG of any size: a game with its own icon '
                     'keeps it, so a front end can pass a stand-in without knowing what the game carries (default: the FALLBACK_ICON setting, else such an app\'s icon is blank)')
@@ -4377,7 +4644,10 @@ def _main(args, cleanup):
     repo = find_repo(here)
     prepare_xcode = args.prepare_xcode or PREPARE_XCODE
     platform = args.platform or PLATFORM
-    if platform not in ('ios', 'mac', 'mac-app'): raise BuildError(f'PLATFORM / --platform must be ios, mac or mac-app: {platform}')
+    if platform not in ('ios', 'mac', 'mac-app', 'android'): raise BuildError(f'PLATFORM / --platform must be ios, mac, mac-app or android: {platform}')
+    android = platform == 'android'   # the APK and the game folder for a phone (android_options, android_prereqs, android_shaders, android_apk, android_game_folder)
+    if android: android_options(args); prepare_xcode = False   # the settings of the Apple builds are skipped (said)
+    android_xlate = android_prereqs(repo, tool_env()) if android else None   # before the input is read: a machine without the Android tools stops here
     mac = platform in ('mac', 'mac-app')   # the Mac's shaders and host only: no iOS shaders, Xcode project or IPA (mac_run prints the command; mac-app packs a Mac app, mac_app)
     mac_pack = platform == 'mac-app'
     speedfix = getattr(args, 'acnh_speedfix', None)
@@ -4399,11 +4669,11 @@ def _main(args, cleanup):
     if mac and not keep: say('keeping the extracted game files all the same: the game runs from them on the Mac' + (' and the app is made of clones of them' if mac_pack else '')); keep = True
     if prepare_xcode and not keep: raise BuildError('--prepare-xcode requires --keep-extracted: Xcode builds from the extracted files')
     if args.xcode_workspace and not prepare_xcode: raise BuildError('--xcode-workspace requires --prepare-xcode')
-    romfs_mode = args.romfs or ROMFS
+    romfs_mode = 'bundle' if android else args.romfs or ROMFS   # Android: the game folder holds the RomFS
     if romfs_mode not in ('bundle', 'separate'): raise BuildError(f'ROMFS / --romfs must be bundle or separate: {romfs_mode}')
     if romfs_mode == 'separate' and mac: raise BuildError(f'--romfs separate keeps the game files off the iPhone app: it cannot be combined with --platform {platform}, which runs from the extracted files')
     if romfs_mode == 'separate' and not keep: raise BuildError('--romfs separate requires --keep-extracted: the image must remain available for the one-time transfer to the phone')
-    shader_files = SHADER_FILES if args.shader_files is None else args.shader_files
+    shader_files = False if android else SHADER_FILES if args.shader_files is None else args.shader_files
     if shader_files and (mac or prepare_xcode): raise BuildError('SHADER_FILES / --shader-files shapes the IPA for install tools that cannot copy a large file: it cannot be combined with ' + (f'--platform {platform}' if mac else '--prepare-xcode, which Xcode installs'))
     gpu_opt = (args.gpu or PSO_GPUS).strip()
     if gpu_opt and not gamemod.valid_gpu_list(gpu_opt, allow_none=True):
@@ -4542,6 +4812,8 @@ def _main(args, cleanup):
     if speedfix is not None and not out_file:
         out_ipa = out_ipa.with_name(out_ipa.stem + '-60fps.ipa')
     if mac_pack and out_file and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
+    if android:   # one folder holding the APK and game/ (android_out)
+        out_ipa = android_out(out_file, out_home, g.get('ipa'), shadowed)
     project = work / 'xcode/DmIOS.xcodeproj'
     workspace = Path(os.path.expanduser(args.xcode_workspace or XCODE_WORKSPACE)).resolve() if (args.xcode_workspace or XCODE_WORKSPACE) else nsp_dir.parent / 'NxNative.xcworkspace'
     if prepare_xcode and workspace.suffix != '.xcworkspace': raise BuildError('--xcode-workspace must end in .xcworkspace')
@@ -4555,7 +4827,7 @@ def _main(args, cleanup):
             if not saved_signing and legacy_config.exists() and f'/gen/{g.id}/' in legacy_config.read_text():
                 saved_signing = xcode_projects.signing_settings(repo / 'dm/ios/DmIOS.xcodeproj')
         except ValueError as e: raise BuildError(str(e)) from e
-    say('Mac app: the Mac shaders and the Mac host, packed into a Mac app; no iOS shaders, Xcode project or IPA' if mac_pack else 'Mac-only build for development: the Mac shaders and the Mac host, no iOS shaders, Xcode project or IPA' if mac else f'Xcode project: {project}' if prepare_xcode else f'output IPA: {out_ipa}')
+    say(f'Android: the APK and the game folder in {out_ipa} (experimental: no phone has run it); no iOS shaders, Xcode project or IPA' if android else 'Mac app: the Mac shaders and the Mac host, packed into a Mac app; no iOS shaders, Xcode project or IPA' if mac_pack else 'Mac-only build for development: the Mac shaders and the Mac host, no iOS shaders, Xcode project or IPA' if mac else f'Xcode project: {project}' if prepare_xcode else f'output IPA: {out_ipa}')
     say(f'work folder (extracted game files in extract/, {"kept for the next build" if keep else "deleted after the IPA is built"}): {work}')
     xlate = repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
     # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere, or the system's temporary folder when
@@ -4563,7 +4835,8 @@ def _main(args, cleanup):
     work_tmp = cleanup.enter_context(scratch_work(work / 'tmp', g.id, scratch_environ(work / 'tmp')))
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp))
     logs = work / 'logs'
-    check_prereqs(env, xlate, mac)
+    if android: xlate = android_xlate   # checked with the Android tools before the input was read (android_prereqs)
+    else: check_prereqs(env, xlate, mac)
     picks = pick_nsps(fam, have, versions)
     nup_label = pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ''
 
@@ -4628,7 +4901,8 @@ def _main(args, cleanup):
     if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
     if seen_shaders and gfx not in ('nvn', 'none'): raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
-    if gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
+    if android: android_graphics(gfx, src, glslc=glslc, vkcap=vkcap, glcap=glcap, nvn_gl=nvn_gl, uedec=uedec)   # what the Android path cannot build yet stops here, before the split
+    elif gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
@@ -4645,6 +4919,7 @@ def _main(args, cleanup):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')
         raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')
     bundle_id = args.bundle_id or BUNDLE_ID or saved_signing.get('PRODUCT_BUNDLE_IDENTIFIER') or f'org.nxnative.{app:016x}'
+    if android: app_name, bundle_id = android_identity(g, app_name, args.app_name or APP_NAME, args.bundle_id or BUNDLE_ID)   # build_apk.sh's: the profile's name, nxnative.android.t<profile ID>
     team_id = args.team_id or TEAM_ID or env.get('DM_TEAM_ID') or saved_signing.get('DEVELOPMENT_TEAM') or '0000000000'
     if prepare_xcode:
         try: xcode_projects.check_bundle_id(workspace, project, bundle_id)
@@ -4668,21 +4943,26 @@ def _main(args, cleanup):
     have = nacp.languages(control)
     lang = game_language(want_lang, bool(lang_in), have)
     say(f'game language: {lang} ({dict(nacp.LANGUAGES)[lang]})' + (f', the game has no {want_lang}' if lang != want_lang else '')
-        + (f'; the game\'s languages: {" ".join(have)}' if have else '; the control data lists no languages (not checked)') + (' (DM_LANG=<code> in the run command changes it)' if mac else ' (DM_LANG=<code> in the app\'s Documents/env.txt changes it)'))
+        + (f'; the game\'s languages: {" ".join(have)}' if have else '; the control data lists no languages (not checked)') + (' (DM_LANG=<code> in the run command changes it)' if mac else ' (DM_LANG=<code> in the game folder\'s env.txt changes it)' if android else ' (DM_LANG=<code> in the app\'s Documents/env.txt changes it)'))
 
-    patched = work / f'patched_{pkg_ver}'
-    g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional, romfs=game_romfs, dlc_roms=dlc_roms)
+    patched = work / (f'patched_{pkg_ver}{ANDROID_REWRITE}' if android else f'patched_{pkg_ver}')   # Android: rewritten for Linux, beside the Apple rewrite (each keeps its own key)
+    g = rewrite(py, repo, game / 'ExeFS', patched, dict(env, DM_TARGET='linux') if android else env, logs, g, provisional, romfs=game_romfs, dlc_roms=dlc_roms)
     chain_header(py, repo, env, logs)   # before any host is built
+    if android: vk_chain_header(py, repo, env, logs)
     if provisional or derived:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
         provisional_prep(py, repo, env, logs, g)
         if provisional and heapck and pg.heap_check_needed(game / 'ExeFS'):
-            if apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
+            if android: android_skip('heap check', 'it boots the game in the Mac host, and these modules are rewritten for Linux; the profile keeps its guessed heap keys')
+            elif apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
     nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+    if android: android_nro_check(nro_dir, g)   # an NRO only a boot can capture: no Android build yet
     g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional, romfs=game_romfs, aoc=aoc, dlc_roms=dlc_roms)
     ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
-    if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
+    if android and (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS'):
+        android_skip('address region check', 'it boots the game in the Mac host, and these modules are rewritten for Linux; the profile keeps its address regions as they are')
+    elif (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
@@ -4722,6 +5002,7 @@ def _main(args, cleanup):
                 if dlc_src[k][0]:
                     say(f'DLC: {dlc_src[k][1]}')
                     needs_oodle = True
+        if android and needs_oodle: android_refuse('the shader split', 'this game\'s shader archives are decoded by its own decoder in the Mac host')
         oodle = (lambda: {'DM_OODLE_HOST': str(build_mac_host(repo, work / 'tools/dmhost', env, logs, g)), 'DM_OODLE_MODULES': str(patched)}) if needs_oodle else None
         own = bool(provisional or derived)   # the shader tables come from this build's split (the profile's are checked otherwise)
         write_tables = own
@@ -4750,14 +5031,16 @@ def _main(args, cleanup):
         pkey = split_shaders(py, repo, [game_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables)
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
-        ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
+        if android: ios = android_shaders(py, repo, sh, xlate, env, logs, g, pkey)   # the chain's Vulkan output (dmsh_spv.py), not the Metal libraries
+        else: ios = build_shaders(py, repo, sh, xlate, env, logs, g, pkey, mac, seen, None if mac else ios_wants_pulling(g, ios_gpus(gpu_opt, g, default_gpu_opt), prepare_xcode, env))
         if nvn_gl:
             mac_out = ios if mac else sh / 'cache'
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
             build_gl_shaders(py, repo, [cap], sh, env, logs, g, mac=mac, mac_out=mac_out)
     motion = MOTION if args.motion is None else args.motion
     jit = uses_jit(game / 'ExeFS')
-    if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
+    if jit and android: android_skip('nn::jit capture', 'it boots the game in the Mac host; whether the Android host can run the plugin\'s code made at run time is unverified')
+    elif jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
     def make_trinity_overlay(source, overlay):
         assert oodle is not None
@@ -4766,13 +5049,25 @@ def _main(args, cleanup):
             raise ValueError(f'could not prepare the Trinity movement script (see {log})')
     trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
     romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay, source=game_romfs)
-    if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
+    if not motion: say('motion (gyro): off, DM_MOTION=0 is in the game folder\'s env.txt' if android else 'motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
         b, u = picks[pkg_ver]
         discovered = discover_sibling_programs(fam, app, b, u, nx, keys, logs / f'programs_list_{pkg_ver}.log', env)
         if discovered:
             say('multi-program application: discovered sibling program(s) ' + ', '.join(f'{i} ({d["tid"]:016X})' for i, d in discovered.items()))
+    if android:   # the APK and the game folder (dm/android/app/README.md, "Game files")
+        if getattr(args, 'in_programs', None) is not None or g.get('programs', '') or discovered: android_refuse('a game of several programs', 'the Android app holds one program')
+        if user_icon or spare_icon: android_skip('--icon / --fallback-icon', 'the Android app has no game icon yet')
+        if args.show_fps or (args.show_fps is None and SHOW_FPS): android_skip('the frame-rate counter', 'the Android app has none yet; DM_SHOW_FPS is the iPhone app\'s')
+        if gfx == 'nvn': android_skip('the pipeline archive and the prewarm lists\' pipelines', 'they are Metal pipelines; the Vulkan replay keeps its own pipeline cache on the phone')
+        apk = android_apk(repo, g, work, env, logs, out_ipa / f'{Path(g.get("ipa")).stem}.apk')
+        android_game_folder(out_ipa / 'game', patched, romfs, dlc_roms, ios if gfx == 'nvn' else None, lambda: android_fonts(py, repo, work, env, logs), control, android_env(lang, env_file))
+        rmtree(work / 'tmp')
+        if not keep and not existing: say(f'deleting the extracted game files: {ex}'); rmtree(ex)
+        android_done(out_ipa, apk, bundle_id)
+        report_profile_status(g, reg, pkg_ver, derived, provisional, 'APK', patched)
+        return
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}

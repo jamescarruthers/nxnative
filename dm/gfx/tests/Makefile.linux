@@ -1,0 +1,132 @@
+# The Vulkan replay's tests on Linux (x86_64), on whatever Vulkan driver the machine has: Mesa's lavapipe (software) here, no phone needed.
+#   make -C dm/gfx/tests -f Makefile.linux GAME=<base game title ID> check
+# What it builds (all under build/linux-<arch>/, git-ignored):
+#   - the record layer (dm/gfx/nvn/hle_nvn.c, #included by the test as t_nvn.c does) with the Linux compat layer of dm/host/linux (compiled read-only: that directory is the host
+#     build's), and the replay layer dm/gfx/vkr in place of nvn_mtl.m
+#   - linux/hle_x86.py: an x86_64 copy of dm/host/hle.h's two arm64-only pieces (a clang VFS overlay; the source tree is not touched)
+#   - linux/nvn_thunks_x86.py: the slot trampolines of nvn_thunks.S / nvn_entry.S in x86_64 assembly, generated from nvn_thunks.S's own name table
+#   - linux/vk_fixtures.py: the test's shaders, GLSL fixtures compiled by glslangValidator and passed through the chain's Vulkan output step (dm/gfx/tools/dmsh_spv.py)
+# The game profile only gives hle_nvn.c its compile-time constants (no game files are read). The test sources live in linux/: the Mac Makefile runs every t_*.c of this directory.
+ifeq ($(strip $(GAME)),)
+ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),all)),)
+$(error GAME is not set: make -f Makefile.linux GAME=<base game title ID>: $(shell python3 ../../games/game.py list 2>/dev/null | awk -F'\t' '{printf "%s  ", $$1}'))
+endif
+endif
+# A cross build for arm64, its replay compiled with the host's flags (dm/host/Makefile.linux: x18 reserved, the compat header), so it is the code the arm64 host links:
+#   make -f Makefile.linux GAME=<id> ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" all-bin
+#   make -f Makefile.linux GAME=<id> ARCH=aarch64 B=build/android-arm64 CC=<NDK>/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang all-bin
+# and the glibc one run under qemu-user on an arm64 Mesa (lavapipe and the Vulkan loader for arm64, in a folder linux/arm64_vk_sysroot.sh makes; the machine's own packages
+# are not touched), the same checks as check:
+#   linux/arm64_vk_sysroot.sh <folder>
+#   make -f Makefile.linux GAME=<id> ARCH=aarch64 CC="clang --target=aarch64-linux-gnu" VK_SYSROOT=<folder> check-qemu
+ARCH ?= $(shell uname -m)
+B = build/linux-$(ARCH)
+CC = clang
+VKH = ../../third_party/vulkan-headers/include
+HOSTL = ../../host/linux
+GEN = $(B)/gen
+OPT ?= -O1 -g
+WARN = -Wall -Wno-unused-function -Wno-format
+# every source: the compat layer's headers, its forced include (the x86_64 copy on x86_64), the profile header
+ifeq ($(ARCH),x86_64)
+COMPAT = -include linux/x86_compat.h
+THUNKS = $(B)/thunks.o
+OVERLAY_DEP = $(B)/hle_x86.yaml
+OVERLAY = -ivfsoverlay $(OVERLAY_DEP)
+else
+COMPAT = -ffixed-x18 -include $(HOSTL)/dm_linux_compat.h
+THUNKS = $(B)/nvn_thunks.o $(B)/nvn_entry.o
+endif
+CFLAGS = -std=gnu11 $(OPT) $(WARN) -fblocks -D_GNU_SOURCE -I$(HOSTL)/include $(COMPAT) -I../nvn/include -I$(GEN) -I$(VKH)
+VKFLAGS = -std=gnu11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare -D_GNU_SOURCE -I../nvn/include -I$(GEN) -I$(VKH)
+# arm64: the replay as dm/host/linux/cc.sh compiles it into the host (x18 reserved, the compat header)
+ifneq ($(ARCH),x86_64)
+VKFLAGS += -fblocks -I$(HOSTL)/include $(COMPAT)
+endif
+
+# bionic has pthreads in libc and no libpthread
+LIBS = $(if $(findstring android,$(CC)),-ldl -lm,-lpthread -ldl -lm)
+
+VKR_SRC = $(sort $(wildcard ../vkr/*.c))
+VKR_H = $(wildcard ../vkr/*.h)
+NVN_SRC = ../nvn/nvn_dirty.c ../nvn/nvn_tex.c ../nvn/nvn_capture.c ../tex/nvn_deswizzle.c ../tex/nvn_fmt_mtl.c
+HOST_SRC = $(HOSTL)/compat.c $(HOSTL)/dispatch.c $(HOSTL)/blocks.c
+GFX_H = $(wildcard ../nvn/*.h ../nvn/*.inc ../tex/*.h) ../../host/hle.h $(GEN)/game_profile.h
+OBJ = $(patsubst ../%.c,$(B)/obj/%.o,$(VKR_SRC) $(NVN_SRC)) $(patsubst $(HOSTL)/%.c,$(B)/obj/hostl/%.o,$(HOST_SRC)) $(B)/obj/t_host_stubs.o $(B)/obj/t_vk_host.o $(THUNKS)
+
+.PHONY: all all-bin check check-qemu clean fixtures
+all: $(B)/t_vk_nvn $(B)/fx/.stamp
+all-bin: $(B)/t_vk_nvn
+
+$(GEN)/game_profile.h: ../../games/game.py $(wildcard ../../games/$(GAME)/*.tsv)
+	@mkdir -p $(GEN)
+	python3 ../../games/game.py header $(GAME) $@
+$(B)/hle_x86.yaml: linux/hle_x86.py ../../host/hle.h
+	python3 linux/hle_x86.py ../../host/hle.h $(B)
+$(B)/thunks.s: linux/nvn_thunks_x86.py ../nvn/nvn_thunks.S
+	@mkdir -p $(B)
+	python3 linux/nvn_thunks_x86.py ../nvn/nvn_thunks.S $@
+$(B)/thunks.o: $(B)/thunks.s
+	$(CC) -c -o $@ $<
+# arm64: the record layer's own Mach-O assembly, spelled for ELF as the host's Linux build does it (dm/host/linux/macho_asm.py)
+$(B)/nvn_%.o: ../nvn/nvn_%.S $(HOSTL)/macho_asm.py $(GEN)/game_profile.h
+	@mkdir -p $(B)
+	$(CC) -E -x assembler-with-cpp -I../../host -I../nvn/include -I$(GEN) $< -o $@.i
+	python3 $(HOSTL)/macho_asm.py $@.i $@.s
+	$(CC) -c -x assembler $@.s -o $@
+$(B)/fx/.stamp: linux/vk_fixtures.py ../tools/dmsh_spv.py
+	@mkdir -p $(B)/fx
+	python3 linux/vk_fixtures.py $(B)/fx
+	@touch $@
+fixtures: $(B)/fx/.stamp
+
+$(B)/obj/vkr/%.o: ../vkr/%.c $(VKR_H) $(GFX_H) Makefile.linux
+	@mkdir -p $(dir $@)
+	$(CC) $(VKFLAGS) -c -o $@ $<
+$(B)/obj/nvn/%.o: ../nvn/%.c $(GFX_H) $(OVERLAY_DEP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(OVERLAY) -c -o $@ $<
+$(B)/obj/tex/%.o: ../tex/%.c $(GFX_H) $(OVERLAY_DEP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(OVERLAY) -c -o $@ $<
+# compat.c reads the arm64 signal-context members in its own sampling handler: on x86_64 it keeps x86_compat.h's stand-in context (nothing here takes those signals;
+# the define means nothing on arm64)
+$(B)/obj/hostl/%.o: $(HOSTL)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DDM_X86_TEST_KEEP_UC -Wno-unused-variable -c -o $@ $<
+$(B)/obj/t_host_stubs.o: t_host_stubs.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DDM_TEST_NVN_SDK -c -o $@ $<
+$(B)/obj/t_vk_host.o: linux/t_vk_host.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+$(B)/obj/t_vk_nvn.o: linux/t_vk_nvn.c ../nvn/hle_nvn.c $(GFX_H) $(VKR_H) $(OVERLAY_DEP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(OVERLAY) -c -o $@ $<
+$(B)/t_vk_nvn: $(B)/obj/t_vk_nvn.o $(OBJ)
+	$(CC) -o $@ $^ $(LIBS) -rdynamic
+
+# Each pool backing (DM_VK_POOL) in its own run: import (VK_EXT_external_memory_host) and copy (explicit upload / download at submission boundaries)
+# The import run also saves its first presented frame with DM_NVN_SHOT, which must then exist
+# The pipeline cache (DM_PSO_ARCHIVE): the import run starts from an empty folder and writes it, the copy run reads that file (--cache-read)
+# TRUN: what runs the test (empty: this machine; check-qemu: qemu-user on VK_SYSROOT)
+check: all
+	rm -rf $(B)/out-import/shot-0.ppm $(B)/pso
+	DM_VK_POOL=import DM_PSO_ARCHIVE=$(B)/pso DM_NVN_SHOT=0:$(B)/out-import/shot-0.ppm $(TRUN) $(B)/t_vk_nvn $(B)/fx $(B)/out-import
+	test -s $(B)/out-import/shot-0.ppm
+	DM_VK_POOL=copy DM_PSO_ARCHIVE=$(B)/pso $(TRUN) $(B)/t_vk_nvn $(B)/fx $(B)/out-copy --cache-read
+	python3 ../vkr/vkr_coverage.py --check
+# The guest's library path and the ICD file are paths inside VK_SYSROOT (qemu-user's -L prefixes the guest's absolute paths with it)
+check-qemu: TRUN = LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json qemu-aarch64-static -L $(VK_SYSROOT)
+check-qemu: check
+ifneq ($(filter check-qemu,$(MAKECMDGOALS)),)
+ifneq ($(ARCH),aarch64)
+$(error check-qemu runs the arm64 build: ARCH=aarch64 CC="clang --target=aarch64-linux-gnu")
+endif
+ifeq ($(wildcard $(VK_SYSROOT)/usr/share/vulkan/icd.d/lvp_icd.json),)
+$(error check-qemu needs VK_SYSROOT=<an arm64 root with Mesa's lavapipe>: linux/arm64_vk_sysroot.sh <folder> makes one)
+endif
+endif
+
+clean:
+	rm -rf $(B)

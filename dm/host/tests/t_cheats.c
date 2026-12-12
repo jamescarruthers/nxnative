@@ -126,7 +126,12 @@ int main(int argc, char **argv) {
     const char *tmp = getenv("TMPDIR");
     snprintf(root, sizeof root, "%s/t_cheats.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
+#ifdef __APPLE__
     img = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    // Linux aliases a file's pages (linux/include/mach/mach.h vm_remap): main's image is a memfd registered for aliasing, as loader.c's image_mmap maps it
+    int img_fd = dm_linux_memfd("t_cheats", IMG); img = img_fd < 0 ? MAP_FAILED : mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_SHARED, img_fd, 0); if (img == MAP_FAILED || dm_linux_vm_share(img, IMG, img_fd, 0)) { perror("image memfd"); return 1; } close(img_fd);
+#endif
     heap = calloc(1, 0x10000); heap_open = 0x10000;
     gas = mmap(NULL, GAS, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (gas == MAP_FAILED || mprotect(gas, 0x10000, PROT_READ | PROT_WRITE)) { perror("guest block"); return 1; }

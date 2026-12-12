@@ -360,7 +360,11 @@ cleanup_sta1:
 }
 
 static void check_pktinfo_send(void) {
+#ifdef __APPLE__
     unsigned lo0 = if_nametoindex("lo0");
+#else
+    unsigned lo0 = if_nametoindex("lo");   // Linux's loopback interface
+#endif
     CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
     if (!lo0) return;
 
@@ -369,7 +373,11 @@ static void check_pktinfo_send(void) {
     CHECK(rx >= 0 && tx >= 0, "open UDP sockets for IP_PKTINFO send check");
     if (rx < 0 || tx < 0) { if (rx >= 0) close(rx); if (tx >= 0) close(tx); return; }
 
+#ifdef __APPLE__
     struct sockaddr_in bound = {.sin_len = sizeof bound, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+#else
+    struct sockaddr_in bound = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+#endif
     socklen_t blen = sizeof bound;
     CHECK(ldn_set_sock_defaults(rx, 0) == 0 && ldn_set_sock_defaults(tx, 0) == 0 &&
           bind(rx, (const struct sockaddr *)&bound, sizeof bound) == 0 &&

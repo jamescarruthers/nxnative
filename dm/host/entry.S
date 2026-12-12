@@ -8,12 +8,32 @@
     .globl _unimpl_stubs
     .p2align 3
 _unimpl_stubs:
+#ifdef __APPLE__
     .set k, 0
     .rept 4096                // = hle.c MAX_STUB
     movz x9, #k
     b _unimpl_entry
     .set k, k + 1
     .endr
+#else
+// Linux / Android: the stubs are entered by an indirect branch from the game's code, so each starts with a BTI landing pad (a NOP where BTI is off: on a CPU without it, or
+// when the host is not built with -mbranch-protection and its pages are not guarded). The game's pages are never guarded (loader.c maps them without PROT_BTI), and a
+// branch from an unguarded page reaches its target as a call (BTYPE 01 for BR, 10 for BLR), which bti c accepts whatever register the branch used. A stub stays 8 bytes
+// (hle.c: &unimpl_stubs[k]): the pad and a branch to the k-th entry of _unimpl_stubs_2, which loads the number as above
+    .set k, 0
+    .rept 4096                // = hle.c MAX_STUB
+    bti c
+    b _unimpl_stubs_2 + 8 * k
+    .set k, k + 1
+    .endr
+_unimpl_stubs_2:
+    .set k, 0
+    .rept 4096
+    movz x9, #k
+    b _unimpl_entry
+    .set k, k + 1
+    .endr
+#endif
 
     .globl _unimpl_entry
     .p2align 2
@@ -39,6 +59,7 @@ _unimpl_entry:
     .globl _dm_gate_stubs
     .p2align 4
 _dm_gate_stubs:
+#ifdef __APPLE__
     .set k, 0
     .rept 1024                // = thread.c GATE_SLOTS
     mov x29, x30
@@ -47,6 +68,27 @@ _dm_gate_stubs:
     b _dm_gate
     .set k, k + 1
     .endr
+#else
+// Linux / Android: the gate block enters stub k with blr, so it starts with a BTI landing pad (see _unimpl_stubs). A stub stays 16 bytes (thread.c: dm_gate_stubs + 16 * k):
+// the pad, x29 = the return point, and a branch to the k-th entry of _dm_gate_stubs_2, which loads the slot's gate stack top as above
+    .set k, 0
+    .rept 1024                // = thread.c GATE_SLOTS
+    bti c
+    mov x29, x30
+    b _dm_gate_stubs_2 + 16 * k
+    brk #0x1
+    .set k, k + 1
+    .endr
+_dm_gate_stubs_2:
+    .set k, 0
+    .rept 1024
+    adrp x30, _dm_gate_top@PAGE
+    ldr x30, [x30, #(8 * k)]
+    b _dm_gate
+    brk #0x1
+    .set k, k + 1
+    .endr
+#endif
 
     .globl _dm_gate
     .p2align 2
@@ -163,6 +205,9 @@ _dm_gate:
     .globl _dm_thread_enter
     .p2align 2
 _dm_thread_enter:
+#ifndef __APPLE__
+    bti c                     // called through a pointer (BTI: see _unimpl_stubs)
+#endif
     mov sp, x2
     mov x29, #0
     mov x16, x0
@@ -171,3 +216,26 @@ _dm_thread_enter:
     br x16
 1:  bl _dm_thread_returned
     brk #0
+#ifndef __APPLE__
+// Linux / Android: the ELF property that marks this object BTI (and PAC) compatible, when the build asks for branch protection (-mbranch-protection=standard): the linker marks the
+// host so only when every object is, and the loader then guards its code pages. Without the option there is no note, and the host's pages are not guarded
+#if defined(__ARM_FEATURE_BTI_DEFAULT) || defined(__ARM_FEATURE_PAC_DEFAULT)
+    .pushsection .note.gnu.property, "a"
+    .balign 8
+    .long 4                   // name size
+    .long 16                  // descriptor size
+    .long 5                   // NT_GNU_PROPERTY_TYPE_0
+    .asciz "GNU"
+    .long 0xc0000000          // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+    .long 4
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && defined(__ARM_FEATURE_PAC_DEFAULT)
+    .long 3                   // BTI | PAC
+#elif defined(__ARM_FEATURE_BTI_DEFAULT)
+    .long 1                   // BTI
+#else
+    .long 2                   // PAC
+#endif
+    .long 0
+    .popsection
+#endif
+#endif

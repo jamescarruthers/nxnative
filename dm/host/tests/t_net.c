@@ -4,6 +4,9 @@
 __thread _Atomic int dm_host_work;
 #include <assert.h>
 #include <net/if.h>
+#ifndef __APPLE__
+#include <arpa/inet.h>   // ntohl / htonl, which Darwin's <net/if.h> brings in
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +61,11 @@ static void *blocked_event_read(void *p) {
 static _Atomic int g_lan_starts, g_lan_wifi_calls, g_lan_fanout_loopback;
 static void mock_lan_start(void) { atomic_fetch_add(&g_lan_starts, 1); }
 static unsigned mock_lan_peer_if(uint32_t addr) {
+#ifdef __APPLE__
     return (ntohl(addr) >> 24) == 127 ? if_nametoindex("lo0") : 0;
+#else
+    return (ntohl(addr) >> 24) == 127 ? if_nametoindex("lo") : 0;   // Linux's loopback interface
+#endif
 }
 static size_t mock_lan_peers(uint32_t *out, size_t cap) {
     if (!atomic_load(&g_lan_fanout_loopback)) return 0;

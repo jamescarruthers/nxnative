@@ -5,12 +5,17 @@
 // deallocated on one serial queue so the SDK's cancellable GetHostByName (RequestCancelHandle / Cancel) can retire it while the caller releases its guest core
 // (dm_thread_native_wait). Guest structures are copied field by field: Horizon's AddrInfo puts addr before canonname; SDK 4's plain addrinfo puts canonname first
 // (Mario Kart 8 Deluxe 3.0.5's DNSSerializer at sdk+0xafa94); hostent is {name, aliases, s32 family, s32 length, addresses}.
+// On Linux and Android the query is the system resolver's getaddrinfo (IPv4) on a thread of its own, which a Cancel abandons (see res_thread).
 #include "hle.h"
 #include "hle_net.h"
 #include "net_socket.h"
 #include <arpa/inet.h>
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <dns_sd.h>
+#else
+#include <sys/socket.h>
+#endif
 #include <netdb.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -46,20 +51,26 @@ typedef struct res_job {
     uint32_t id, addresses[RES_ADDRESSES];
     size_t count;
     int done, error, finished;
+#ifdef __APPLE__
     DNSServiceRef service;
+#endif
     char name[NI_MAXHOST];
 } res_job;
 static pthread_mutex_t g_res_lock = PTHREAD_MUTEX_INITIALIZER;
 static res_job *g_res_jobs[RES_JOBS];
 static _Atomic uint64_t g_res_next_id = 1;
+#ifdef __APPLE__
 static pthread_once_t g_res_once = PTHREAD_ONCE_INIT;
 static dispatch_queue_t g_res_queue;
 static void res_queue_init(void) { g_res_queue = dispatch_queue_create("org.nxnative.resolver", DISPATCH_QUEUE_SERIAL); }
 static dispatch_queue_t res_queue(void) { pthread_once(&g_res_once, res_queue_init); return g_res_queue; }
+#endif
 
 static void res_release(res_job *job) {
     if (atomic_fetch_sub(&job->references, 1) == 1) { pthread_cond_destroy(&job->changed); pthread_mutex_destroy(&job->lock); free(job); }
 }
+#ifdef __APPLE__
+
 static void res_finish(res_job *job, int error) {   // on the queue
     if (job->finished) return;
     job->finished = 1;
@@ -108,22 +119,110 @@ static void res_cancel_job(void *context) {   // on the queue
     res_finish(job, NX_ECANCELED);
     res_release(job);   // the reference dm_net_cancel took
 }
+#else
+// Linux / Android: there is no DNS-SD client, and the system resolver's getaddrinfo (glibc's stub resolver; bionic's, which asks netd's DnsResolver for the app's network)
+// blocks and cannot be cancelled once it runs (glibc's getaddrinfo_a cancels only queued requests, and bionic has none). So each lookup runs getaddrinfo on a detached
+// thread of its own, with the resolver's own finite deadline (resolv.conf's timeout and attempts; netd's) in place of kDNSServiceFlagsTimeout. A Cancel finishes the job at
+// once with ECANCELED, as the Apple build's does, and the thread's late answer is dropped. g_res_lock serialises finishing (the Apple build's serial queue does that there):
+// a job is in g_res_jobs exactly until it is finished. The thread holds the job's second reference. Threads still running after their job finished (cancelled lookups) are
+// bounded by RES_THREADS: a lookup beyond that fails with EAGAIN rather than piling up threads behind a resolver that does not answer.
+enum { RES_THREADS = 2 * RES_JOBS };
+static _Atomic unsigned g_res_threads;
+static void res_finish_locked(res_job *job, int error) {   // with g_res_lock held
+    if (job->finished) return;
+    job->finished = 1;
+    for (unsigned i = 0; i < RES_JOBS; i++) if (g_res_jobs[i] == job) { g_res_jobs[i] = NULL; break; }
+    pthread_mutex_lock(&job->lock); job->error = error; job->done = 1; pthread_cond_broadcast(&job->changed); pthread_mutex_unlock(&job->lock);
+}
+// getaddrinfo's EAI_* (glibc's and bionic's numbers differ, so by name) as res_lookup's result: RES_NO_ADDRESS for a negative answer, else a Linux (Horizon) errno
+static int res_gai_error(int code, int saved_errno) {
+    switch (code) {
+        case EAI_NONAME:
+#ifdef EAI_NODATA
+        case EAI_NODATA:
+#endif
+#ifdef EAI_ADDRFAMILY
+        case EAI_ADDRFAMILY:
+#endif
+            return RES_NO_ADDRESS;
+        case EAI_AGAIN: return NX_ETIMEDOUT;    // no answer in the resolver's time: getaddrinfo's EAI_AGAIN, as the Apple build's kDNSServiceErr_Timeout
+        case EAI_MEMORY: return NX_ENOMEM;
+        case EAI_SYSTEM: return saved_errno > 0 ? saved_errno : NX_EIO;   // Linux's errno numbers are Horizon's
+        default: return NX_EIO;
+    }
+}
+static void *res_thread(void *context) {
+    res_job *job = context;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;   // one entry per address; IPv4 only, as kDNSServiceProtocol_IPv4
+    int code = getaddrinfo(job->name, NULL, &hints, &list), saved = errno;
+    uint32_t addresses[RES_ADDRESSES];
+    size_t count = 0;
+    int error = code ? res_gai_error(code, saved) : 0;
+    for (const struct addrinfo *p = list; !error && p; p = p->ai_next) {
+        if (p->ai_family != AF_INET || !p->ai_addr || p->ai_addrlen < sizeof(struct sockaddr_in)) continue;
+        uint32_t value = ((const struct sockaddr_in *)p->ai_addr)->sin_addr.s_addr;
+        size_t i = 0; while (i < count && addresses[i] != value) i++;
+        if (i < count) continue;
+        if (count == RES_ADDRESSES) { error = NX_EOVERFLOW; break; }
+        addresses[count++] = value;
+    }
+    if (list) freeaddrinfo(list);
+    if (!error && !count) error = RES_NO_ADDRESS;
+    pthread_mutex_lock(&g_res_lock);
+    if (!job->finished) {
+        if (!error) { memcpy(job->addresses, addresses, count * sizeof *addresses); job->count = count; }
+        res_finish_locked(job, error);
+    }
+    pthread_mutex_unlock(&g_res_lock);
+    res_release(job);   // the thread's reference
+    atomic_fetch_sub(&g_res_threads, 1);
+    return NULL;
+}
+static void res_start_locked(res_job *job) {   // with g_res_lock held; on failure the job finishes at once and the thread's reference is dropped
+    pthread_t thread;
+    pthread_attr_t attr;
+    int error = 0;
+    if (atomic_fetch_add(&g_res_threads, 1) >= RES_THREADS) error = NX_EAGAIN;
+    else if (pthread_attr_init(&attr)) error = NX_ENOMEM;
+    else {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thread, &attr, res_thread, job)) error = NX_EAGAIN;
+        pthread_attr_destroy(&attr);
+    }
+    if (!error) return;
+    atomic_fetch_sub(&g_res_threads, 1);
+    res_finish_locked(job, error);
+    res_release(job);
+}
+#endif
 
 // The IPv4 addresses (network order) of a host name. 0, a Linux errno number, or RES_NO_ADDRESS
 static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
     if (!dm_net_online_enabled()) return NX_ENETDOWN;
+#ifdef __APPLE__
     dispatch_queue_t queue = res_queue();
     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
+#else
+    res_job *job = calloc(1, sizeof *job);
+#endif
     if (!job) return NX_ENOMEM;
     if (pthread_mutex_init(&job->lock, NULL)) { free(job); return NX_ENOMEM; }
     if (pthread_cond_init(&job->changed, NULL)) { pthread_mutex_destroy(&job->lock); free(job); return NX_ENOMEM; }
+#ifdef __APPLE__
     atomic_init(&job->references, 2);   // the caller's and the queue's
+#else
+    atomic_init(&job->references, 2);   // the caller's and the lookup thread's
+#endif
     job->id = id; snprintf(job->name, sizeof job->name, "%s", name);
     pthread_mutex_lock(&g_res_lock);
     unsigned slot = 0; while (slot < RES_JOBS && g_res_jobs[slot]) slot++;
+#ifdef __APPLE__
     if (slot < RES_JOBS) { g_res_jobs[slot] = job; dispatch_async_f(queue, job, res_start); }
+#else
+    if (slot < RES_JOBS) { g_res_jobs[slot] = job; res_start_locked(job); }
+#endif
     pthread_mutex_unlock(&g_res_lock);
     if (slot == RES_JOBS) { pthread_cond_destroy(&job->changed); pthread_mutex_destroy(&job->lock); free(job); return NX_EAGAIN; }
     pthread_mutex_lock(&job->lock);
@@ -144,6 +243,7 @@ uint32_t dm_net_request_cancel_handle(void) {
 int dm_net_cancel(uint32_t id) {
     if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
+#ifdef __APPLE__
     dispatch_queue_t queue = res_queue();
     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
     pthread_mutex_lock(&g_res_lock);
@@ -151,6 +251,13 @@ int dm_net_cancel(uint32_t id) {
         res_job *job = g_res_jobs[i];
         if (job && job->id == id) { atomic_fetch_add(&job->references, 1); dispatch_async_f(queue, job, res_cancel_job); }
     }
+#else
+    pthread_mutex_lock(&g_res_lock);
+    for (unsigned i = 0; i < RES_JOBS; i++) {
+        res_job *job = g_res_jobs[i];
+        if (job && job->id == id) res_finish_locked(job, NX_ECANCELED);   // the lookup thread's answer, when it comes, is dropped
+    }
+#endif
     pthread_mutex_unlock(&g_res_lock);
     return 0;
 }

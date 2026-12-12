@@ -4454,3 +4454,86 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 - **Fix:** general (`host` / chain-bound) in `dmsh_xlate` (`InstEmitAluHelper.cs`, `InstEmitFloatComparison.cs`, `Simplification.cs`, `Optimizer.cs`, `ConstantFolding.cs`). `FlushDenormalForCompare` skips redundant denormal flushes when both operands denote the same float value (`cmp(ftz(x), ftz(x)) ≡ cmp(x, x)`), `GetFPComparison` folds all 16 Maxwell and Ampere self-comparison modes directly to `false` (`F`/`Lt`/`Gt`/`Ne`), `true` (`T`/`Equ`/`Leu`/`Geu`), `IsNan(x)` (`Nan`/`Neu`/`Ltu`/`Gtu`), or `!IsNan(x)` (`Num`/`Eq`/`Le`/`Ge`) with `Abs`/`Neg`/`FTZ` unwrapped, and SSA `Simplification` folds copy-propagated self-comparisons (`MOV R15, R14; FSETP.NEU R14, R15`) plus double `BitwiseNot` to `IsNan(x)` / `false`.
 - **Check:** `dm/gfx/tests/test_dmsh_maxwell_ftz.py` (all 16 Maxwell self-compare modes + copy-propagated SSA fold, plus `DMSH_TEST_GPU=1` M4 Pro execution under `-fmetal-math-mode=relaxed` across `qNaN`, `-qNaN`, `sNaN`, `±Inf`, `±0.0`, subnormal, and finite floats) and `dm/gfx/tests/test_dmsh_ampere_alu.py` (`CompareFtz.test_self_compare_folds_to_isnan_and_skips_ftz`).
 - **Found on:** [Bayonetta 3](../../dm/games/01004A4010FEA000/README.md#found-on-this-game) (1.2.0 / `v131072`, [GitHub issue #3883](https://github.com/seedds/nxnative/issues/3883)): 2,117 shaders affected (title screen `bc81affcfed03823`, Verse 1 combat, portal explosion, and FLOCCUS scroll/fight); non-finite pixels dropped to 0 across all passes after the fix.
+
+## Vulkan output of the translation chain
+
+A second output of the chain for a Vulkan replay (the Android port): the translator's SPIR-V of each shader, carried to Vulkan without SPIRV-Cross and Metal. It is written by `dm/gfx/tools/dmsh_spv.py`; its constants are in `dm/gfx/nvn/dmsh_vk_abi.h`; its tests are `dm/tools/tests/test_dmsh_spv.py`. The Metal output (`b-<DMSH_CHAIN>/`) is unchanged. This is not the path of games that ship SPIR-V themselves (`vk_shaders.py`, Vulkan on Metal).
+
+### What each step of the Metal chain becomes
+
+Every step after the translator emits SPIR-V is one of three kinds. **K**: NVN or Maxwell semantics, needed on any backend. **M**: only because of Metal, MSL or Apple's compiler; the Vulkan output drops it. **R**: reflection the host reads. Counts: 24 K, 46 M, 15 R. Vulkan gets every M step for free. K steps marked *todo* are not yet in `dmsh_spv.py`.
+
+| Kind | Step (Metal side) | Vulkan output |
+|---|---|---|
+| K | translator job from the control section: `dmsh_build.py` `job_for`, `vertex_ab`, `tf_layout`, `early_fragment_tests`, `unity_acescc_lut`, `ps_omap`, `record_index` | the same functions, read from `dmsh_build.py` (`dmsh_spv.lifted`), so both outputs translate the same job |
+| K | translator options `MetalUniformBounds`, `MetalBufferImageBias`, `MetalStorageBounds`, `MetalFirstStore`, `Ampere` (`Program.cs`) | kept: the bounds banks 25 to 27 (`DMSH_CBSIZE_BANK`, `DMSH_TBIAS_BANK`, `DMSH_SBLEN_BANK`) are in the SPIR-V and the reflection, filled as on Metal |
+| K | one-lane subgroups in vertex and domain shaders: `dmsh_build.py` `spv_single_lane` | the same function |
+| K | `min` / `max` / `clamp` with a NaN operand ([min, max and clamp with a NaN operand](#min-max-and-clamp-with-a-nan-operand)): `dmsh_rewrite.py` `precise` | `ieee_minmax`: `FMin` / `FMax` / `FClamp` → `NMin` / `NMax` / `NClamp` |
+| K | unwritten outputs read as (0, 0, 0, 1): `dmsh_entry.py` `vs_init` | `init_outputs` |
+| K | outputs a paired pixel shader reads: `dmsh_build.py` `vs_pad` | `pad_outputs` (pixel shaders are converted first) |
+| K | inputs used only as integers, second translator pass: `dmsh_entry.py` `int_inputs` | `int_inputs`, the same second pass |
+| K | NVN's GL depth mode: `dmsh_entry.py` `vs_depth` (`main0` and `main0_z`) | `depth_spec`: one specialization constant (below) |
+| K | window origin and Y direction | none in the module: as on Metal ([Lower-left window origin](rendering.md#lower-left-window-origin)), the replay flips the viewport (negative height), the winding and the presented image; the translator answers upper-left with no Y negation for both outputs |
+| K | base instance: `dmsh_entry.py` `vs_base_instance` | replay: `gl_InstanceIndex` already includes `firstInstance`; the replay writes c0 + `DMSH_C0_BASE_INSTANCE` as the Mac host does (*todo* in the replay for indirect draws) |
+| K | alpha test: `dmsh_alpha.py` | *todo*: Vulkan has none; a specialization constant per compare function, as `dmsh_alpha.py` makes variants |
+| K | logic operations: `dmsh_logic.py` | replay: native `logicOp` where the device has the feature; otherwise *todo* (variants as `dmsh_logic.py`) |
+| K | zero blend weight with a NaN colour ([A NaN colour under a zero blend weight](#a-nan-colour-under-a-zero-blend-weight)): `dmsh_rewrite.py` `blend_zero` | *todo*: depends on the device's blender; to be measured on Android GPUs |
+| K | typed colour outputs: `dmsh_entry.py` `fs_uint` (`main0_u`) | *todo*: Vulkan also leaves a float output to an integer attachment undefined; a variant with the output types of the attachments |
+| K | border colours: `dmsh_rewrite.py` `border_emu` | replay: `VK_EXT_custom_border_color` |
+| K | layer and viewport index from a vertex shader: `dmsh_entry.py` `vs_layer`, `vs_viewport_mask` | native (`shaderOutputLayer` / `shaderOutputViewportIndex`, Vulkan 1.2, or `VK_EXT_shader_viewport_index_layer`); the reflection lists the capability |
+| K | transform feedback: `dmsh_build.py` `tf_layout`, `vs_tf` | the layout is in the reflection (`tf`); native with `VK_EXT_transform_feedback`, otherwise *todo* emulation |
+| K | tessellation modes: `dmsh_tess.py` | the translator's execution modes, and `tess_mode` in the reflection |
+| K | geometry shaders | native; the translator's `GeometryShaderPassthrough` answer (`Program.cs`) assumes `NV_geometry_shader_passthrough`, which Android lacks (*open*, a translator change) |
+| K | 64-bit image atomics: `dmsh_atomic.py` `wide_atomics` | native with `shaderImageInt64Atomics`; otherwise *todo* |
+| K | threadgroup memory over the limit: `dmsh_rewrite.py` `tg_spill` | *todo*: many Android GPUs also have 32 KiB; the reflection gives the size to check |
+| K | per-vertex attributes (LDTRAM): `dmsh_rewrite.py` `per_vertex` | *open*: the translator writes a Metal form; Vulkan's `PerVertexKHR` needs a translator change |
+| K | warp-synchronous shared memory fences | the translator's `dmsh_tg_fence` body is already a workgroup-scope memory barrier, which is correct on Vulkan |
+| K | resource handles from uniform buffers and pools: `dmsh_reflect.py` `decode_tex` | the same reflection (below) |
+| M | `dmsh_rewrite.py`: `tg_fence`, `ldsm_barriers` (AGX1 fences), `bit0_mask`, `select_guards`, `mul_extended`, `float_add_msl`, `uniform_tests`, `gather_offsets`, `gather_quad`, `hmma_msl`, `shared_store_msl`, `storage_subword_msl`, `const_subgroup_shuffle`, `discard_outputs`, `discard_unify`, `frag_z_snap`, `compute_loops`, `max_threads`, `raw_noinline`, `raw_cache_by_value`, `sparse_storage_inline` | dropped: MSL spellings or Apple compiler and GPU workarounds |
+| M | `dmsh_wide.py` `wide_loads`, `constant_reads`; `dmsh_metalwa.py`; `dmsh_wrap.py`; argument buffers and pool pointers | dropped |
+| M | `dmsh_geometry.py` (geometry as compute), `dmsh_build.py` `gs_slice`, `geometry_finish`; `dmsh_tess.py` hull and domain wrappers; `vs_tf` capture entry; `dmsh_entry.py` `vs_writes`, `vs_discard`, `vs_layer_entry`, `drop_point_size` | dropped: Vulkan has geometry, tessellation and rasterizer discard |
+| M | `dmsh_pull.py` (vertex pulling), `dmsh_vin.py` (format-class inputs), `dmsh_fetch.py` (tile reads), `dmsh_side.py` (side libraries) | dropped; a Vulkan vertex input must still match its format's numeric type (the reflection gives each input's type) |
+| M | `dmsh_mesh.py`, `dmsh_meshstage.py` (NVN2 task and mesh), `dmsh_rt*.py` | refused for now (`VK_EXT_mesh_shader` later) |
+| M | SPIRV-Cross, `metal` / `metallib`, `ios_metal.py`, `pso_offline.py` | none |
+| R | `dmsh_reflect.py` `reflect`: binding kinds, slots, `fixed`, `bank`, `tbx`, `sbx`, pool kinds | the same kinds and fields, from a synthesized argument-buffer view (`msl_view`), plus `vk` per binding |
+| R | `drv_reads`, `unfillable`; `c1`; `notes`; `first_store`; `frag_out_map`; `uses_frag_coord`; `fetch1d`; threadgroup size; raster facts; vertex inputs; specialization constants; `inputs.tsv`; `c1_full.tsv` / `cb_extent.tsv` | the same names in `<key>_v.json`; `c1_full.tsv` and `cb_extent.tsv` *todo* |
+
+### Depth mode and window origin
+
+A vertex, domain or geometry module (the last stage before the rasterizer) declares one boolean specialization constant, `DMSH_VK_SPEC_DEPTH_GL` (ID 0, `dm_depth_gl`, default false). With it true, the module writes `z' = fma(z, 0.5, w * 0.5)` at every return of the entry point, or before every `EmitVertex` / `EmitStreamVertex`. This is the arithmetic of the Metal `main0`. With it false, z goes out as the game wrote it.
+
+- Device with `VK_EXT_depth_clip_control`: create the pipeline with `negativeOneToOne` from the game's depth mode, and leave the constant false.
+- Device without it: set the constant from the depth mode (`nvnDeviceSetDepthMode`, which a game can change at run time; [04-graphics.md](../agents/04-graphics.md)). A mode change selects a second pipeline, as `main0` / `main0_z` do on Metal.
+
+Only the stage that feeds the rasterizer may take true. The window origin is not in the module (see the table).
+
+### Bindings
+
+Every resource of a module is in its stage's descriptor set: vertex 0, pixel 1, hull 2, domain 3, geometry 4, compute 0 (`DMSH_VK_SET_*`). Bindings are dense, 0 to n−1, in the translator's order. The translator's own numbers run on past every array: a pool of 2^20 handles takes 2^20 of them. Each binding in the reflection has:
+
+- the Metal reflection's fields (`kind`, `reg`, `fixed`, `bank`, `tbx`, `sbx`, …; the kinds of `dmsh_abi.h`), so the replay fills the driver tables c0 and c2, the uniform buffers c[3 + slot], the bounds banks and the handle tables as the Mac host does;
+- `vk`: `set`, `binding`, `type` and `vk_type` (`VkDescriptorType`), `count` (0 for a runtime array), and `patch`, the word offsets of the set and binding literals in the module. A replay can move a binding by writing two words, for example to fit fewer sets than `maxBoundDescriptorSets`.
+
+A combined texture is one `combined_image_sampler` descriptor. The reflection lists it twice, as `tex` and `samp_tex` (with `sampler_of`), as on Metal. Pool arrays (`tex_pool`, `samp_pool`, `img_pool`) keep their array length; they need descriptor indexing and `NonUniform` on the device.
+
+### Files and stamp
+
+For each shader key (`sha256(control[0:0x880] + code)[:16]`) there are two files in `<out>/v-<DMSH_CHAIN>-<DMSH_VK_CHAIN>/`:
+
+- `<key>_v.spv`: one module, entry point `main`, validated by `spirv-val --target-env vulkan1.1`. Unused capabilities are pruned (the translator declares `Float64`, the subgroup capabilities, `ImageGatherExtended`, buffer images, `ImageQuery` and pixel interlock in every module, and a Vulkan device needs a feature for each declared one).
+- `<key>_v.json`: the reflection. It also holds `vk_format` (`DMSH_VK_FORMAT`), `chain`, `vk_chain`, `stage`, `execution_modes`, `spec_constants`, `inputs` / `outputs` / `builtins_in` / `builtins_out`, `capabilities`, `extensions`, `rewrites` and `spv_sha256`.
+
+A full build stamps the folder with the Metal build's `inputs.tsv` (`dmsh_chain.write_stamp`: the game and the digest of its profile inputs). It also writes `_v_build.json` (each key: `ok` or the reason it failed) and packs the folder into `v-<…>.img` (`dm/tools/shader_lib.py`). A replay takes a folder only when its name holds the `DMSH_CHAIN` and `DMSH_VK_CHAIN` it was built with and the stamp names its game and inputs, as the Mac host does for `b-<V>/`.
+
+`DMSH_VK_CHAIN` (`dm/gfx/nvn/dmsh_vk_chain.h`, `dmsh_spv.py --header`) hashes `dmsh_spv.py` and `dmsh_vk_abi.h`. Neither file is in `DMSH_CHAIN`, so a change to the Vulkan output does not make the Metal libraries stale. The folder name has both versions: a change to the translator or to the `dmsh_build.py` functions the Vulkan output reuses changes `DMSH_CHAIN`, and so it also makes the Vulkan output stale.
+
+### Building
+
+`dmsh_spv.py build <package> <out> [keys]` with `DM_GAME` set, as `dmsh_build.py`. `XLATE` is a translator built for the machine. On Linux, with the .NET 10 SDK:
+
+```
+dotnet publish dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj -c Release -r linux-x64 -p:PublishAot=false --self-contained false \
+  -p:XlateSourceSha=$(python3 dm/gfx/tools/dmsh_chain.py --xlate-source-sha) -o <scratch>/xlate
+```
+
+The build refuses a translator whose `--source-sha` is not the repository's. Do not replace `dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate`: `dmsh_chain.lock` fingerprints it. `dmsh_spv.py convert <key> <stage> <spv> <res.json> <out> [job.json]` converts one translator output.
