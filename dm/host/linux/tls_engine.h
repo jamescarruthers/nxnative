@@ -1,14 +1,16 @@
 // Linux / Android compat (dm/host/linux): the TLS engine hle_ssl_linux.c runs nn::ssl connections on. hle_ssl_linux.c keeps everything that is not TLS itself (the
 // registry of the guest's Context and Connection objects, imported certificates, the socket, options, blocking and non-blocking I/O, timeouts, peeking, partial writes, Poll),
-// as hle_ssl_apple.m does around SecureTransport; an engine supplies the protocol and the certificate checks. No engine is linked yet: the repository vendors no TLS library,
-// and Android's platform BoringSSL is not part of the NDK's stable API. An engine built on mbedTLS (3.x) or BoringSSL registers itself with dm_ssl_set_engine before the
-// first handshake (from its own constructor, or the front end's start-up). Without one, a handshake fails with a [RED] line and every other call keeps its Apple meaning.
+// as hle_ssl_apple.m does around SecureTransport; an engine supplies the protocol and the certificate checks. The host's engine is linux/tls_mbedtls.c, on mbedTLS 3.6
+// (dm/third_party/mbedtls; Android's platform BoringSSL is not part of the NDK's stable API). An engine registers itself with dm_ssl_set_engine before the first handshake
+// (from its own constructor, as tls_mbedtls.c does, or the front end's start-up). Without one, a handshake fails with a [RED] line and every other call keeps its Apple
+// meaning.
 //
 // What an engine must do, to match the Apple build (hle_ssl_apple.m, ssl_backend.h):
 //   - TLS client on a connected, non-blocking TCP descriptor it does not own (never close it); I/O with send(..., MSG_NOSIGNAL) / recv, so a closed peer is EPIPE, not
 //     SIGPIPE (Linux has no SO_NOSIGPIPE). A bare TCP EOF before close_notify is a failure, not an orderly end (truncation).
 //   - Versions min_version..max_version (TLS record numbers, 0x0301 TLS 1.0 .. 0x0304 TLS 1.3). The Apple build caps at TLS 1.2 (SecureTransport); an engine may offer 1.3
-//     when max_version says so.
+//     when max_version says so. One that lacks a version in the range says so in a [RED] line and offers the rest (mbedTLS 3 has no 1.0 / 1.1), or fails open when
+//     nothing of the range is left: never a version outside it, never silently.
 //   - SNI with the host name unless it is an IP literal (RFC 6066); verification of the chain against the system's roots plus the context's imported certificates (anchors,
 //     added, never instead of the system's), and of the name (DNS SANs, or IP SANs for a literal). No callback or option turns verification off: the guest's VerifyOption
 //     bits (always at least PeerCa | HostName, as hle_ssl_linux.c enforces) and its SkipDefaultVerify option are not obeyed, as on Apple.
@@ -53,5 +55,6 @@ typedef struct dm_tls_engine {
     int (*cipher)(dm_tls_session *s, uint16_t *suite, unsigned *version);        // the negotiated IANA suite and record version
     size_t (*alpn_selected)(dm_tls_session *s, char *out, size_t capacity);      // the server's choice, its length (0 for none)
     int (*pkcs12_open)(const void *bytes, size_t size, const char *password, size_t password_size);   // 1 when the password opens a key and certificate in it
+                                                                                                      // (or, for bags in a cipher the engine lacks, its MAC: with a [RED] line)
 } dm_tls_engine;
 void dm_ssl_set_engine(const dm_tls_engine *engine);

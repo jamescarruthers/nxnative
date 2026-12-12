@@ -110,6 +110,41 @@ $(B)/t_linux_vm: t_linux_vm.c ../linux/compat.c ../linux/include/mach/mach.h $(B
 $(B)/t_loader_linux: t_loader_linux.c ../loader.c ../code_write.h ../dm.h ../hle.h $(B)/entry.o $(B)/limg/main.patched.bin $(B)/.compat FORCE | $(B)
 	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
 	$(LCC) -O1 -g -Wall -Werror -Wno-unused-function -I.. -I../gen/$(GAME) -o $@ t_loader_linux.c $(B)/entry.o
+# ---- AAC: t_aac_linux, linux/aac_linux.c's AudioConverter on dm/third_party/fdk-aac, with hle_movie.c's own calls (md_aac, Flush), on the synthetic fixtures in aac/
+# (aac/make_fixtures.py). Its own block, all of it here. It has its own rule, so it joins MEM_OWN_TESTS, the list of tests the build loop and `one` leave to this file.
+# Its two libraries are the host build's (Makefile.linux, TARGET linux): libvpx for hle_movie.c, and fdk-aac
+AAC_LINUX_TESTS = t_aac_linux
+MEM_OWN_TESTS += $(AAC_LINUX_TESTS)   # LINUX_TESTS takes MEM_OWN_TESTS as it is when used, so this also lists the test there, once
+AAC_LIBS = ../gen/linux/vpx/libvpx.a ../gen/linux/fdk-aac/libfdk-aac.a
+FDK_INC = -I../../third_party/fdk-aac/cpp/libAACdec/include -I../../third_party/fdk-aac/cpp/libSYS/include
+.PHONY: aac-libs
+aac-libs:
+	@$(MAKE) --no-print-directory -C .. -f Makefile.linux TARGET=linux GAME=$(GAME) $(AAC_LIBS:../%=%)
+$(B)/t_aac_linux: t_aac_linux.c ../linux/aac_linux.c ../hle_movie.c $(wildcard aac/*.aacfx) $(B)/.compat aac-libs FORCE | $(B)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -I.. -I../gen/$(GAME) -I../../games/$(GAME) -I../../third_party/libvpx \
+	  -I../../third_party/libvpx/config -I../../third_party/stb_vorbis $(FDK_INC) -o $@ t_aac_linux.c ../linux/aac_linux.c $(AAC_LIBS)
+# ---- end of AAC ----
+# ---- mbedTLS: t_tls_mbedtls, linux/tls_mbedtls.c (the nn::ssl engine) and hle_ssl_linux.c over it, against mbedTLS's own server on loopback in the test's process. Its own
+# block, all of it here. The test builds its own copy of dm/third_party/mbedtls: the host's configuration plus tls_mbedtls_test_config.h (the server, the certificate writer,
+# key generation), so the host's library stays a client; the test's sources are compiled with the same two configuration headers. Three runs: the machine's roots, a roots
+# file of the test's CA, no roots. It has its own rule, so it joins MEM_OWN_TESTS (and through it LINUX_TESTS)
+TLS_LINUX_TESTS = t_tls_mbedtls
+MEM_OWN_TESTS += $(TLS_LINUX_TESTS)   # LINUX_TESTS takes MEM_OWN_TESTS by reference (above), so the test is listed once
+TLS_MBEDTLS = ../../third_party/mbedtls
+TLS_FLAGS = -DMBEDTLS_CONFIG_FILE='"dm_mbedtls_config.h"' -DMBEDTLS_USER_CONFIG_FILE='"tls_mbedtls_test_config.h"' -I$(TLS_MBEDTLS)/config -I$(TLS_MBEDTLS)/include -I$(CURDIR)
+TLS_LIB = $(B)/mbedtls/libmbedtls.a
+TLS_AR = $(if $(shell command -v llvm-ar),llvm-ar,aarch64-linux-gnu-ar)
+$(B)/mbedtls/%.o: $(TLS_MBEDTLS)/library/%.c $(sort $(shell find $(TLS_MBEDTLS) -name '*.h')) tls_mbedtls_test_config.h Makefile.linux | $(B)
+	@mkdir -p $(dir $@)
+	$(ASM_CC) -O2 -g -ffixed-x18 $(TLS_FLAGS) -I$(TLS_MBEDTLS)/library -c $< -o $@
+$(TLS_LIB): $(patsubst $(TLS_MBEDTLS)/library/%.c,$(B)/mbedtls/%.o,$(sort $(wildcard $(TLS_MBEDTLS)/library/*.c)))
+	rm -f $@; $(TLS_AR) rcs $@ $^
+$(B)/t_tls_mbedtls: t_tls_mbedtls.c ../linux/tls_mbedtls.c ../linux/hle_ssl_linux.c ../linux/tls_engine.h ../ssl_backend.h tls_mbedtls_test_config.h $(TLS_LIB) $(NET_DEPS)
+	@$(MAKE) --no-print-directory -C .. game_profile GAME=$(GAME)
+	$(LCC) -O1 -g -Wall -Werror -I.. -I../gen/$(GAME) $(TLS_FLAGS) -o $@ t_tls_mbedtls.c ../hle_net_backend.c ../hle_net_resolve.c $(TLS_LIB) -lpthread
+CMD_t_tls_mbedtls = $(RUN) $(B)/t_tls_mbedtls && $(RUN) $(B)/t_tls_mbedtls --roots-file && $(RUN) $(B)/t_tls_mbedtls --no-roots
+# ---- end of mbedTLS ----
 $(B):
 	mkdir -p $@
 # tests/Makefile's rules do not name the compat layer, which cc.sh adds: a change to it removes the built tests, so build makes them again

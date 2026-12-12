@@ -89,6 +89,26 @@ $(O)/opus/%.o: $(OPUS)/%.c $(sort $(shell find $(OPUS) -name '*.h')) Makefile.li
 	$(CC_T) -O2 -g -fPIC -fvisibility=hidden $(OPUS_DEFS) -I$(OPUS) -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/src -c $< -o $@
 $(OPUS_LIB): $(patsubst $(OPUS)/%.c,$(O)/opus/%.o,$(OPUS_SRC))
 	rm -f $@; $(AR) rcs $@ $^
+# ---- fdk-aac: the AAC decoder behind linux/aac_linux.c's AudioConverter (Linux and Android only: AudioToolbox decodes AAC on Apple). Its own block, all of it here ----
+# The 97 C++ sources of dm/third_party/fdk-aac (the decoder half; README.md there), compiled by the target's clang as C++ without exceptions or RTTI, as upstream builds them. They call
+# only the C library (no operator new, no C++ runtime), so the link stays a C link with no libstdc++ / libc++; x18 stays reserved, as in the host's own code. The library goes
+# after the host's objects through TARGET_LIBS, and aac_linux.c (a linux/*_linux.c source, so in LINUX_SRC) gets the decoder's two public include folders
+FDK = ../third_party/fdk-aac/cpp
+FDK_SRC = $(sort $(wildcard $(FDK)/*/src/*.cpp))
+FDK_LIB = $(O)/fdk-aac/libfdk-aac.a
+FDK_INC = -I$(FDK)/libAACdec/include -I$(FDK)/libSYS/include
+$(O)/fdk-aac/%.o: $(FDK)/%.cpp $(sort $(shell find $(FDK) -name '*.h') $(wildcard $(FDK)/*/src/arm/*.cpp)) Makefile.linux
+	@mkdir -p $(dir $@)
+	$(CC_T) -x c++ -O2 -g -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti -ffixed-x18 $(addprefix -I,$(wildcard $(FDK)/*/include)) -c $< -o $@
+$(FDK_LIB): $(patsubst $(FDK)/%.cpp,$(O)/fdk-aac/%.o,$(FDK_SRC))
+	rm -f $@; $(AR) rcs $@ $^
+fdk-aac: $(FDK_LIB)
+libs: $(FDK_LIB)
+%/linux/aac_linux.c.o: HOST_CFLAGS += $(FDK_INC)
+$(O)/$(GAME)/dmhost: $(FDK_LIB)
+TARGET_LIBS += $(FDK_LIB)
+.PHONY: fdk-aac
+# ---- end of fdk-aac ----
 .PHONY: libs
 libs: $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB)
 
@@ -137,6 +157,28 @@ OBJ_DIR = $(O)/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_C) $(LINUX_SRC) $(HOST_S),$(OBJ_DIR)/host/$(s).o) $(foreach s,$(GFX_C),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o) \
            $(foreach s,$(APP_SRC),$(OBJ_DIR)/app/$(notdir $(s)).o)
 HOST_BIN = $(O)/$(GAME)/dmhost
+# ---- mbedTLS: the TLS engine of nn::ssl (linux/hle_ssl_linux.c), linux/tls_mbedtls.c on dm/third_party/mbedtls (Linux and Android only: Apple has SecureTransport). Its own
+# block, all of it here ----
+# Every .c of dm/third_party/mbedtls/library (the subset README.md there lists), configured by our config/dm_mbedtls_config.h, a TLS client only (the server and certificate
+# writer files there are empty in this configuration; dm/host/tests builds them for its loopback server). x18 stays reserved, as in the host's own code: guest threads run
+# the handshake. tls_mbedtls.c registers the engine from a constructor, so it is linked as an object, not from the archive
+MBEDTLS = ../third_party/mbedtls
+MBEDTLS_SRC = $(sort $(wildcard $(MBEDTLS)/library/*.c))
+MBEDTLS_LIB = $(O)/mbedtls/libmbedtls.a
+MBEDTLS_INC = -DMBEDTLS_CONFIG_FILE='"dm_mbedtls_config.h"' -I$(MBEDTLS)/config -I$(MBEDTLS)/include
+$(O)/mbedtls/%.o: $(MBEDTLS)/library/%.c $(sort $(shell find $(MBEDTLS) -name '*.h')) Makefile.linux
+	@mkdir -p $(dir $@)
+	$(CC_T) -O2 -g -fPIC -fvisibility=hidden -ffixed-x18 $(MBEDTLS_INC) -I$(MBEDTLS)/library -c $< -o $@
+$(MBEDTLS_LIB): $(patsubst $(MBEDTLS)/library/%.c,$(O)/mbedtls/%.o,$(MBEDTLS_SRC))
+	rm -f $@; $(AR) rcs $@ $^
+mbedtls: $(MBEDTLS_LIB)
+libs: $(MBEDTLS_LIB)
+LINUX_SRC += linux/tls_mbedtls.c
+%/linux/tls_mbedtls.c.o: HOST_CFLAGS += $(MBEDTLS_INC)
+$(HOST_BIN): $(MBEDTLS_LIB)
+TARGET_LIBS += $(MBEDTLS_LIB)
+.PHONY: mbedtls
+# ---- end of mbedTLS ----
 .DEFAULT_GOAL := dmhost
 .PHONY: dmhost game_profile clean FORCE
 FORCE:

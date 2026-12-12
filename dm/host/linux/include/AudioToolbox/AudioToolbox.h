@@ -5,7 +5,9 @@
 //     and discards what it gets (there is no sound device in the Linux build), with a [RED] line when one starts
 //   - one output device (kAudioObjectSystemObject's default output and its only device): its name, a stereo 48 kHz stream format, no preferred channel layout
 //   - kAudioFormatProperty_ChannelMap for layouts given by tag, bitmap or descriptions (the tags listed below)
-//   - AudioConverter: no decoder. AudioConverterNew fails (kAudioConverterErr_FormatNotSupported) with a [RED] line: AAC movie audio is silent, as hle_movie.c reports
+//   - AudioConverter: the AAC decoder hle_movie.c asks for (AAC-LC, HE-AAC v1 / v2; raw access units with an MPEG-4 ES descriptor or AudioSpecificConfig as the magic cookie, to
+//     interleaved 16-bit PCM), on the Fraunhofer FDK decoder (dm/third_party/fdk-aac) in linux/aac_linux.c, which the host and the AAC test link. Every other conversion, and
+//     a program that does not link aac_linux.c, gets linux/audiotoolbox.c's weak stand-ins: AudioConverterNew fails (kAudioConverterErr_FormatNotSupported) with a [RED] line
 // Listeners are kept and called for nothing: this device never changes.
 #pragma once
 #ifdef __APPLE__
@@ -164,13 +166,20 @@ OSStatus AudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlags *ioActionF
 OSStatus AudioOutputUnitStart(AudioUnit ci);
 OSStatus AudioOutputUnitStop(AudioUnit ci);
 
-// ---- AudioConverter: no decoder here (see above) ----
+// ---- AudioConverter: AAC to PCM (see above) ----
 typedef struct dm_audio_converter *AudioConverterRef;
 typedef UInt32 AudioConverterPropertyID;
 typedef OSStatus (*AudioConverterComplexInputDataProc)(AudioConverterRef inAudioConverter, UInt32 *ioNumberDataPackets, AudioBufferList *ioData,
                                                        AudioStreamPacketDescription **outDataPacketDescription, void *inUserData);
 #define kAudioConverterDecompressionMagicCookie 0x646d6763u   // 'dmgc'
 #define kAudioConverterErr_FormatNotSupported 0x666d743f      // 'fmt?'
+#define kAudioConverterErr_PropertyNotSupported 0x70726f70    // 'prop'
+#define kAudioConverterErr_InvalidOutputSize 0x696e737a       // 'insz'
+#define kAudioConverterErr_RequiresPacketDescriptionsError 0x68706b64   // 'hpkd'
+#define kAudioCodecUnsupportedFormatError 0x21646174          // '!dat': a magic cookie the decoder does not take
+#define kAudioCodecBadDataError 0x62616461                    // 'bada': a packet the decoder could not decode (its frame is concealed)
+#define kAudio_ParamError (-50)
+#define kAudio_MemFullError (-108)
 OSStatus AudioConverterNew(const AudioStreamBasicDescription *inSourceFormat, const AudioStreamBasicDescription *inDestinationFormat, AudioConverterRef *outAudioConverter);
 OSStatus AudioConverterDispose(AudioConverterRef inAudioConverter);
 OSStatus AudioConverterReset(AudioConverterRef inAudioConverter);

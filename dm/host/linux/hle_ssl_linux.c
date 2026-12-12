@@ -3,13 +3,13 @@
 // parsed and kept as anchors), client identities (PKCS #12), the connection's socket (a duplicate of the guest's network-mode descriptor, dm_net_dup_native), host name,
 // IoMode, VerifyOption, session cache mode, timeout, options, ALPN offer, the certificate buffer and GetServerCertDetail, blocking and non-blocking Read / Write / Peek /
 // Pending / Poll with the guest core released while waiting, and Destroy's close_notify and socket close. The TLS protocol and certificate verification are an engine's
-// (linux/tls_engine.h). No engine is linked yet: the repository vendors no TLS library and the NDK has none, so DoHandshake fails with a [RED] line, and Read / Write /
-// GetCipherInfo / GetNextAlpnProto then fail as on a connection that never shook hands. Context setup (Create, ImportServerPki, GetContextId, Destroy) works in every
-// network mode, as hle_ssl.c expects; connections only under DM_NETWORK=online (hle_ssl.c's gate).
+// (linux/tls_engine.h): the host links linux/tls_mbedtls.c, mbedTLS 3.6 from dm/third_party/mbedtls, which registers itself. A program without an engine (t_ssl_linux's
+// first half) fails DoHandshake with a [RED] line, and Read / Write / GetCipherInfo / GetNextAlpnProto then fail as on a connection that never shook hands. Context setup
+// (Create, ImportServerPki, GetContextId, Destroy) works in every network mode, as hle_ssl.c expects; connections only under DM_NETWORK=online (hle_ssl.c's gate).
 // Certificates: SecCertificateCreateWithData's acceptance is matched by a DER check of the X.509 frame (Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, signatureAlgorithm
 // SEQUENCE, signature BIT STRING }, definite lengths, nothing after it); the engine parses them fully at handshake. ImportClientPki needs the engine to open the PKCS #12 with
-// its password (SecPKCS12Import); without one the PFX frame is checked, the identity is registered with a [RED] line that the password was not checked, and nothing uses
-// it: the Apple build too keeps it for offline context setup only (client authentication is not offered online).
+// its password (SecPKCS12Import; the mbedTLS engine checks the MAC and opens the bags); without one the PFX frame is checked, the identity is registered with a [RED] line
+// that the password was not checked, and nothing uses it: the Apple build too keeps it for offline context setup only (client authentication is not offered online).
 #include "ssl_backend.h"
 #include "hle.h"
 #include "net_socket.h"
@@ -570,7 +570,8 @@ static uint32_t prepare(ssl_connection *c) {
         red_once(&said, "DoHandshake: no TLS engine on this platform (linux/tls_engine.h: mbedTLS or BoringSSL), so TLS connections fail");
         return set_error(c, DM_SSL_FAIL);
     }
-    // Auto: TLS 1.2 only (no silent downgrade); explicit bits select their range, as on Apple. TLS 1.3 is offered when the context asks for it (Apple caps at 1.2)
+    // Auto: TLS 1.2 only (no silent downgrade); explicit bits select their range, as on Apple. TLS 1.3 is offered when the context asks for it (Apple caps at 1.2). The
+    // mbedTLS engine has no TLS 1.0 / 1.1: it narrows a range to 1.2 or refuses one below it, with a [RED] line (linux/tls_mbedtls.c)
     unsigned v = c->context->version, min = 0x0303, max = 0x0303;
     if (!(v & 1)) {
         min = (v & 8) ? 0x0301 : (v & 16) ? 0x0302 : 0x0303;

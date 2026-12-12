@@ -6,6 +6,7 @@
 //   Linux:   no sound device: a clock thread pulls BufferFrameSize frames at the stream's rate and discards them, so a unit started with DM_AUDIO=1 consumes the game's
 //            PCM at the real-time rate exactly as the silent sink does, with a [RED] line when it starts.
 // AudioOutputUnitStop returns once the device thread no longer calls back, as Core Audio's does.
+// AudioConverter: only weak stand-ins that refuse every conversion; the AAC decoder is linux/aac_linux.c (end of this file).
 #ifdef __APPLE__
 #error "dm/host/linux is for Linux and Android builds only"
 #endif
@@ -383,15 +384,18 @@ OSStatus AudioFormatGetProperty(AudioFormatPropertyID id, UInt32 spec_size, cons
     return out ? channel_map(spec_size, spec, out, size) : kAudioFormatUnsupportedPropertyError;
 }
 
-// ---- AudioConverter: no decoder in this build ----
-OSStatus AudioConverterNew(const AudioStreamBasicDescription *from, const AudioStreamBasicDescription *to, AudioConverterRef *out) {
+// ---- AudioConverter: weak stand-ins ----
+// The AAC decoder is linux/aac_linux.c (on dm/third_party/fdk-aac), whose definitions replace these where a program links it: the host does, and t_aac_linux. Every other program
+// that cc.sh links gets these, and no converter is ever made
+#define DM_WEAK __attribute__((weak))
+DM_WEAK OSStatus AudioConverterNew(const AudioStreamBasicDescription *from, const AudioStreamBasicDescription *to, AudioConverterRef *out) {
     (void)to; if (out) *out = NULL;
-    RED_ONCE("audio: no AudioConverter in the Linux build (format %#x asked): AAC needs a decoder here (Android: AMediaCodec \"audio/mp4a-latm\")", from ? from->mFormatID : 0);
+    RED_ONCE("audio: no AudioConverter in this program (format %#x asked): the AAC decoder, linux/aac_linux.c, is not linked into it", from ? from->mFormatID : 0);
     return kAudioConverterErr_FormatNotSupported;
 }
-OSStatus AudioConverterDispose(AudioConverterRef c) { return c ? kAudioConverterErr_FormatNotSupported : noErr; }   // none is ever made
-OSStatus AudioConverterReset(AudioConverterRef c) { (void)c; return kAudioConverterErr_FormatNotSupported; }
-OSStatus AudioConverterSetProperty(AudioConverterRef c, AudioConverterPropertyID id, UInt32 n, const void *p) { (void)c; (void)id; (void)n; (void)p; return kAudioConverterErr_FormatNotSupported; }
-OSStatus AudioConverterFillComplexBuffer(AudioConverterRef c, AudioConverterComplexInputDataProc proc, void *ud, UInt32 *n, AudioBufferList *out, AudioStreamPacketDescription *pd) {
+DM_WEAK OSStatus AudioConverterDispose(AudioConverterRef c) { return c ? kAudioConverterErr_FormatNotSupported : noErr; }   // none is ever made
+DM_WEAK OSStatus AudioConverterReset(AudioConverterRef c) { (void)c; return kAudioConverterErr_FormatNotSupported; }
+DM_WEAK OSStatus AudioConverterSetProperty(AudioConverterRef c, AudioConverterPropertyID id, UInt32 n, const void *p) { (void)c; (void)id; (void)n; (void)p; return kAudioConverterErr_FormatNotSupported; }
+DM_WEAK OSStatus AudioConverterFillComplexBuffer(AudioConverterRef c, AudioConverterComplexInputDataProc proc, void *ud, UInt32 *n, AudioBufferList *out, AudioStreamPacketDescription *pd) {
     (void)c; (void)proc; (void)ud; (void)out; (void)pd; if (n) *n = 0; return kAudioConverterErr_FormatNotSupported;
 }
